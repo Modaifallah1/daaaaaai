@@ -2776,7 +2776,7 @@ function computeIncrementalCutoff(existingRows) {
     return { cutoffDate, maxBatchNum };
 }
 
-// Walks ONLY subdirectories up to depth 4, sorted newest -> oldest at every level, SKIPPING all files!
+// Walks ONLY subdirectories up to depth 4, sorted newest -> oldest at every level, SKIPPING all files and folders older than 4 months (or 7d incremental cutoff)!
 async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "", incrementalNewOnly = false, existingPaths = null, cutoffDate = null } = {}) {
     STATE.isDbIndexing = true;
     STATE.dbIndexCancelled = false;
@@ -2788,6 +2788,11 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         if (!existingPaths) existingPaths = new Set(curRows.map((r) => r.relPath));
         if (!cutoffDate) cutoffDate = computeIncrementalCutoff(curRows).cutoffDate;
     }
+
+    // Hard floor: never index dated folders older than 4 months ago
+    const fourMonthsAgo = new Date();
+    fourMonthsAgo.setMonth(fourMonthsAgo.getMonth() - 4);
+    const effectiveCutoffDate = (cutoffDate && cutoffDate > fourMonthsAgo) ? cutoffDate : fourMonthsAgo;
 
     let totalIndexed = 0;
     let newAdded = 0;
@@ -2819,7 +2824,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
 
                 if (entry.kind === "directory") {
                     const relPath = parentRelPath ? `${parentRelPath}/${entry.name}` : entry.name;
-                    if (incrementalNewOnly && cutoffDate && isFolderOlderThanCutoff(relPath, cutoffDate)) {
+                    if (isFolderOlderThanCutoff(relPath, effectiveCutoffDate)) {
                         continue;
                     }
                     childDirs.push(entry);
@@ -2861,8 +2866,8 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
 
                 if (localSeen % 20 === 0) {
                     const verb = incrementalNewOnly
-                        ? `🔄 New-only scan from ${cutoffDate.toISOString().slice(0, 10)}: "${curLabel}" (+${newAdded} new)`
-                        : `⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders`;
+                        ? `🔄 New-only scan from ${effectiveCutoffDate.toISOString().slice(0, 10)}: "${curLabel}" (+${newAdded} new)`
+                        : `⚡ 8x Indexing "${curLabel}" (>= ${effectiveCutoffDate.toISOString().slice(0, 10)}): ${localSeen} items | ${totalIndexed} folders`;
                     setStatus(verb, "var(--accent)");
                     await new Promise((r) => setTimeout(r, 0));
                 }
@@ -2891,7 +2896,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                 continue;
             }
 
-            if (incrementalNewOnly && cutoffDate && isFolderOlderThanCutoff(relPath, cutoffDate)) {
+            if (isFolderOlderThanCutoff(relPath, effectiveCutoffDate)) {
                 continue;
             }
             if (incrementalNewOnly && consecutiveKnownBatches >= 15) {
