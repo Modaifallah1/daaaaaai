@@ -2582,11 +2582,12 @@ async function saveBatchIndexEntries(entries) {
             const store = tx.objectStore(IDB_BATCH_STORE);
             for (const e of entries) store.put(e);
             tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
         });
         db.close();
     } catch (e) {
         console.warn("Save batch index warning:", e);
+        setStatus(`⚠ DB save error: ${e.message || e}`, "var(--danger)");
     }
     await refreshBatchDbCount();
 }
@@ -2690,11 +2691,12 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
     if (stopBtn) stopBtn.style.display = "inline-flex";
 
     let totalIndexed = 0;
+    let totalEntriesSeen = 0;
     let pendingFlush = [];
     let matchedRecord = null;
 
     const flushBatch = async (force = false) => {
-        if (!pendingFlush.length || (!force && pendingFlush.length < 15)) return;
+        if (!pendingFlush.length || (!force && pendingFlush.length < 5)) return;
         const chunk = pendingFlush;
         pendingFlush = [];
         await saveBatchIndexEntries(chunk);
@@ -2704,56 +2706,70 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         if (STATE.dbIndexCancelled || matchedRecord) return;
         if (depth > maxDepth) return;
 
-        // Read ONLY child directories, completely skipping all files!
+        // Read ONLY child directories, completely skipping all files, with live VPN progress!
         const childDirs = [];
+        let localSeen = 0;
+        const curLabel = parentRelPath || rootHandle.name;
+        setStatus(`📁 Reading "${curLabel}" (depth ${depth}/${maxDepth})...`, "var(--accent)");
+
         try {
             for await (const entry of dirHandle.values()) {
-                if (STATE.dbIndexCancelled) break;
+                if (STATE.dbIndexCancelled || matchedRecord) break;
+                localSeen++;
+                totalEntriesSeen++;
+
                 if (entry.kind === "directory") {
                     childDirs.push(entry);
+                    const relPath = parentRelPath ? `${parentRelPath}/${entry.name}` : entry.name;
+                    const tokens = extractBatchTokens(entry.name);
+                    const record = {
+                        relPath,
+                        name: entry.name,
+                        parentName: rootHandle.name,
+                        depth,
+                        batchNums: tokens,
+                        batchNum: parseBatchNumberFromName(entry.name),
+                        handle: entry,
+                        indexedAt: Date.now(),
+                    };
+                    pendingFlush.push(record);
+                    totalIndexed++;
+
+                    if (targetQuery && folderMatchesQuery(entry.name, targetQuery)) {
+                        matchedRecord = record;
+                        await flushBatch(true);
+                        return;
+                    }
+                    if (pendingFlush.length >= 5) {
+                        await flushBatch(true);
+                    }
+                }
+
+                if (localSeen % 15 === 0) {
+                    setStatus(`📁 "${curLabel}" (depth ${depth}): scanned ${localSeen} items | ${totalIndexed} folders in DB`, "var(--accent)");
+                    await new Promise((r) => setTimeout(r, 0)); // yield so UI repaints DB count
                 }
             }
+            await flushBatch(true);
         } catch (err) {
-            console.warn(`Cannot read directory at ${parentRelPath || rootHandle.name}:`, err);
+            console.warn(`Cannot read directory at ${curLabel}:`, err);
             return;
         }
 
-        // Sort latest -> oldest at THIS folder depth before traversing
+        if (depth >= maxDepth || STATE.dbIndexCancelled || matchedRecord) return;
+
+        // Sort latest -> oldest BEFORE recursing deeper
         childDirs.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
 
         for (const subHandle of childDirs) {
             if (STATE.dbIndexCancelled || matchedRecord) break;
 
+            // Do NOT recurse inside folders that already have a 5+ digit XXXXX batch number
+            // (batch folders contain XXXXX-YY.pdf files, not deeper batch folders!)
+            if (/\d{5,}/.test(subHandle.name)) continue;
+
             const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
-            const tokens = extractBatchTokens(subHandle.name);
-            const record = {
-                relPath,
-                name: subHandle.name,
-                parentName: rootHandle.name,
-                depth,
-                batchNums: tokens,
-                batchNum: parseBatchNumberFromName(subHandle.name),
-                handle: subHandle,
-                indexedAt: Date.now(),
-            };
-
-            pendingFlush.push(record);
-            totalIndexed++;
-
-            if (totalIndexed % 10 === 0) {
-                setStatus(`📁 Indexing folders (depth ${depth}/${maxDepth}, skipping files)... ${totalIndexed} folders | ${relPath}`, "var(--accent)");
-                await flushBatch(false);
-            }
-
-            if (targetQuery && folderMatchesQuery(subHandle.name, targetQuery)) {
-                matchedRecord = record;
-                await flushBatch(true);
-                return;
-            }
-
-            if (depth < maxDepth) {
-                await recurse(subHandle, relPath, depth + 1);
-            }
+            await recurse(subHandle, relPath, depth + 1);
         }
     };
 
@@ -2765,7 +2781,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         if (stopBtn) stopBtn.style.display = "none";
     }
 
-    return { totalIndexed, matchedRecord, cancelled: STATE.dbIndexCancelled };
+    return { totalIndexed, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled };
 }
 
 async function openBatchDirectoryHandle(dirHandle, displayName) {
