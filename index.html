@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0a0a12">
+    <title>Document Viewer</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="style.css">
+    <script src="vendor/pdf.min.js"></script>
+    <script>
+        if (window.location.protocol === 'file:') {
+            document.write('<script src="vendor/pdf.worker.min.js"><\/script>');
+        } else {
+            if (window.pdfjsLib) {
+                pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+            }
+            const mf = document.createElement('link');
+            mf.rel = 'manifest';
+            mf.href = 'manifest.webmanifest';
+            document.head.appendChild(mf);
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('./sw.js').catch(() => {});
+            }
+        }
+    </script>
+</head>
+<body>
+    <!-- PASSWORD LOCK GATE (HIDES EVERYTHING UNTIL UNLOCKED) -->
+    <div id="authGateOverlay" style="position:fixed; inset:0; background:#090b10; z-index:999999; display:flex; align-items:center; justify-content:center;">
+        <div style="width:320px; max-width:90vw; background:#121521; border:1px solid rgba(100,116,139,0.28); border-radius:12px; padding:22px; box-shadow:0 20px 50px rgba(0,0,0,0.6);">
+            <div style="font-size:15px; font-weight:700; color:#e2e8f0; margin-bottom:6px;">Access Required</div>
+            <div style="font-size:12px; color:#94a3b8; margin-bottom:14px;">Enter password to continue.</div>
+            <input type="password" id="inpAuthPass" autocomplete="off" placeholder="Password" style="width:100%; background:#090b10; border:1px solid #334155; color:#f8fafc; padding:9px 12px; border-radius:7px; font-size:13px; outline:none; margin-bottom:10px;">
+            <div id="authErrorMsg" style="font-size:11px; color:#fb7185; min-height:16px; margin-bottom:8px;"></div>
+            <button id="btnAuthUnlock" type="button" style="width:100%; background:#4f46e5; color:#fff; border:none; border-radius:7px; padding:9px; font-size:13px; font-weight:600; cursor:pointer;">Unlock</button>
+        </div>
+    </div>
+
+    <div id="appRoot" style="display:none; flex-direction:column; flex:1; height:100vh; overflow:hidden;">
+    <div class="app-container">
+        <!-- LEFT SIDEBAR -->
+        <aside class="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-title">⚡ BP V2 Web</div>
+                <span id="modeBadge" class="status-pill">Full Analysis</span>
+            </div>
+
+            <div class="folder-picker-box">
+                <div style="display:flex; gap:5px;">
+                    <button id="btnSelectFolder" class="folder-btn" type="button" style="flex:1;" title="Select a batch folder (fast on https/localhost; may scan subfolders on file://)">📂 Batch Folder</button>
+                    <button id="btnPickFiles" class="btn btn-sm btn-outline" type="button" style="padding:0 9px; font-weight:700;" title="Fastest on slow VPN/file:// — select PDFs directly without recursive folder scan">📄 PDFs</button>
+                </div>
+                <input type="file" id="folderInput" webkitdirectory style="display:none;">
+                <input type="file" id="filesInput" multiple accept=".pdf,application/pdf" style="display:none;">
+                <div class="batch-input-group" title="Set Parent Batches folder once to build local batch DB &amp; search latest → oldest">
+                    <input type="text" id="inpBatchSearch" placeholder="Batch # (latest first)">
+                    <button id="btnFindBatch" class="btn btn-sm" type="button" title="Search Parent Folder latest → oldest">🔍</button>
+                    <button id="btnSetParentFolder" class="btn btn-sm btn-outline" type="button" title="Select Parent Folder &amp; build Local Batch DB">📁</button>
+                </div>
+                <input type="file" id="parentFolderInput" webkitdirectory style="display:none;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
+                    <div id="folderNameLabel" class="folder-name-label" title="No folder selected" style="flex:1;">No folder selected</div>
+                    <span id="batchDbCount" class="folder-name-label" style="color:var(--accent); flex-shrink:0;" title="Indexed batch folders in Local DB">DB: 0</span>
+                </div>
+            </div>
+
+            <div id="sidebarRangeRow" class="sidebar-range-btns" style="display:none;">
+                <button id="btnOpenBatchModal" class="btn btn-sm btn-outline" type="button" title="Choose Analyze All or XXXX-YY Range">🎯 Range / Batch</button>
+                <button id="btnClearFolder" class="btn btn-sm btn-outline" type="button" title="Clear current folder list">✖ Clear</button>
+            </div>
+
+            <div class="file-list" id="fileList">
+                <div style="padding:18px 10px; text-align:center; color:var(--text-muted); font-size:11px; line-height:1.5;">
+                    Click <b>Select PDF Folder</b> to load claim PDFs<br>(e.g. <code>228893-105.pdf</code>)
+                </div>
+            </div>
+
+            <div class="file-count-row" style="flex-direction: column; gap: 8px; align-items: stretch; height: auto;">
+                <div style="display:flex; justify-content:space-between; align-items:center; width:100%;">
+                    <span class="file-count" id="fileCount">0 files</span>
+                    <span class="file-count" id="doneCount">0 done</span>
+                </div>
+                <div id="localCacheStats" style="font-size:10px; font-family:'JetBrains Mono',monospace; color:var(--text-muted); display:flex; justify-content:space-between; align-items:center;">
+                    <span id="cacheStatsText">Cache: 0 PDFs (0 MB)</span>
+                    <button id="btnWipeCacheQuick" class="btn-tiny" onclick="wipeAllLocalCache()" title="Wipe all cached PDFs & analysis data from browser storage" type="button" style="color:var(--danger); border-color:rgba(251,113,133,0.3);">🧹 Wipe</button>
+                </div>
+                <div style="display:flex; gap:6px;">
+                    <button id="btnBatchAnalyze" class="btn btn-sm" style="flex:1; justify-content:center; padding:7px; background:linear-gradient(135deg,#f97316,#ea580c); border:none; font-weight:700; display:none;" type="button">
+                        ⚡ Analyze All
+                    </button>
+                    <button id="btnCancelBatch" class="btn btn-sm btn-danger" onclick="cancelBatchRun()" style="display:none; padding:7px 10px; font-weight:700;" type="button" title="Stop batch download & analysis">
+                        ⏹
+                    </button>
+                </div>
+            </div>
+
+            <!-- DEDUCTION NOTES PANEL -->
+            <div class="sidebar-summary-wrap">
+                <div class="deduction-notes" id="deductionNotesPanel" style="display:none;">
+                    <div class="deduction-notes-header">
+                        <span>📋 Deduction Notes</span>
+                        <button class="btn btn-sm btn-outline" onclick="copyAllNotes()" type="button" style="padding:2px 8px; font-size:10px;">📋 ALL</button>
+                    </div>
+                    <div class="deduction-notes-body" id="deductionNotesList"></div>
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <button class="btn btn-sm btn-outline" style="width:100%;" onclick="openSettings()" type="button">⚙ Settings &amp; API Key</button>
+            </div>
+        </aside>
+
+        <!-- CENTER PANEL: CLAIM EDITOR -->
+        <main class="center-panel">
+            <div id="warningBanner" style="display:none; background:#500707; color:#fecaca; padding:10px 12px; font-weight:bold; margin:8px 12px 0; border-radius:6px; font-size:11.5px; border-left:5px solid #ef4444; box-shadow:0 4px 6px rgba(0,0,0,0.3);">
+                <span id="warningText"></span>
+            </div>
+
+            <div class="center-content-scroll">
+                <div id="diagnosisBanner" class="diagnosis-banner" style="display:none;">
+                    <div class="diagnosis-label">🩺 Diagnosis</div>
+                    <div class="diagnosis-text" id="diagnosisText">—</div>
+                </div>
+
+                <div class="section-label">Approval Info</div>
+                <div class="approval-row">
+                    <div class="approval-field">
+                        <label>Approval #</label>
+                        <div class="flex-center gap-4">
+                            <input type="text" id="inpApproval" placeholder="—" style="flex:1; min-width:0;">
+                            <button class="btn-clear" onclick="clearApproval()" title="Clear Approval" type="button">✕</button>
+                        </div>
+                    </div>
+                    <div class="approval-field">
+                        <label>ICD Code</label>
+                        <input type="text" id="inpIcd" placeholder="e.g. J06.9" style="min-width:0;">
+                    </div>
+                    <div class="approval-field">
+                        <label>Service Type</label>
+                        <input type="text" id="inpServiceType" placeholder="e.g. HOS-IP-SRV" style="min-width:0;">
+                    </div>
+                </div>
+
+                <div class="section-label" style="margin-top:4px; display:flex; justify-content:space-between; align-items:center;">
+                    <span>Acts</span>
+                    <button class="btn btn-sm btn-outline" style="padding:2px 8px; font-size:10px;" onclick="addEmptyAct()" type="button">+ Add Act</button>
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Original (اسم البند)</th>
+                                <th>Mapped Act</th>
+                                <th style="text-align:right;">Amount</th>
+                                <th style="width:68px; text-align:right;">Deduct</th>
+                                <th style="width:28px;"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="actsBody">
+                            <tr><td colspan="5" style="text-align:center; padding:18px; color:var(--text-muted);">Select a folder and click a claim file to begin</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- ACTION BAR & TOTALS -->
+            <div class="action-bar">
+                <button id="btnFinalize" class="btn btn-sm btn-success" onclick="finalizeAndExport()" type="button">✅ Finalize &amp; Copy for AHK</button>
+                <button id="btnDoneNext" class="btn btn-sm btn-outline" onclick="markDoneAndNext()" type="button">⏭ Done &amp; Next</button>
+                <div class="spacer"></div>
+                <div class="deduction-group">
+                    <button id="btnNoCons" class="btn btn-sm btn-outline" style="font-size:10px; padding:3px 7px; margin-right:4px;" onclick="toggleNoCons()" title="Toggle: Finalize claim without waiting for Hospital Consumables check" type="button">🧴 CONS</button>
+                    <span>CONS:</span>
+                    <input type="number" id="inpConsPct" value="0" min="0" max="100" step="0.5" title="Consumables Deduction %">
+                    <span>%</span>
+                </div>
+            </div>
+            <div style="padding:7px 12px; border-top:1px solid var(--border); font-family:'JetBrains Mono',monospace; font-size:11px; color:var(--text-muted); display:flex; justify-content:space-between; align-items:center; background:rgba(12,12,20,0.9); flex-shrink:0;">
+                <span>∑ ACTS TOTAL (Gross):</span>
+                <span id="totalAmount" style="color:var(--accent); font-weight:700; font-size:13px;">0.00</span>
+            </div>
+        </main>
+
+        <!-- RESIZE HANDLE -->
+        <div id="resizeHandle" class="resize-handle" title="Drag to resize PDF viewer"></div>
+
+        <!-- RIGHT PANEL: EMBEDDED PDF.JS VIEWER -->
+        <section class="right-panel" id="rightPanel">
+            <div class="pdf-toolbar">
+                <button class="btn btn-sm" onclick="runAnalysisForCurrent()" id="btnAnalyze" type="button">🔍 Analyze Full Bill</button>
+                <button class="btn btn-sm btn-outline" onclick="reanalyzeCurrent()" title="Bypass cache and re-run Gemini" type="button">🔄 Re-analyze</button>
+                <span id="analysisStatus" class="status-pill" style="display:none;"></span>
+                <div id="pageLoadingProgress" style="display:none; flex:1; max-width:140px; align-items:center; gap:6px; margin-left:auto;">
+                    <div style="flex:1; height:6px; background:var(--bg-tertiary); border-radius:3px; overflow:hidden;">
+                        <div id="progressBar" style="width:0%; height:100%; background:var(--accent); transition:width 0.2s;"></div>
+                    </div>
+                    <span id="progressText" style="font-size:10px; color:var(--text-secondary); white-space:nowrap;"></span>
+                </div>
+            </div>
+
+            <div class="viewer-toolbar" id="pdfNavToolbar">
+                <div class="viewer-toolbar-group">
+                    <button class="viewer-btn" id="btnPrevPage" type="button" title="Previous Page">◀</button>
+                    <span class="viewer-info" id="pageInfo">0 / 0</span>
+                    <button class="viewer-btn" id="btnNextPage" type="button" title="Next Page">▶</button>
+                </div>
+                <div class="viewer-toolbar-group">
+                    <button class="viewer-btn" id="btnZoomOut" type="button" title="Zoom Out">−</button>
+                    <span class="viewer-info" id="zoomInfo">100%</span>
+                    <button class="viewer-btn" id="btnZoomIn" type="button" title="Zoom In">+</button>
+                    <button class="viewer-btn" id="btnZoomFit" type="button" title="Reset Zoom">Fit</button>
+                </div>
+            </div>
+
+            <div class="pdf-container" style="flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; position:relative;">
+                <div id="pdfViewerScroll" class="viewer-scroll" style="display:none;"></div>
+                <div id="pdfPlaceholder" style="flex:1; display:flex; align-items:center; justify-content:center; background:#0d101b; color:var(--text-muted); font-size:12px; padding:20px; text-align:center;">
+                    Select a folder and choose a PDF from the left sidebar
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- POST-FOLDER BATCH ACTION MODAL (ALL vs XXXX-YY FROM -> TO) -->
+    <div id="batchActionModal" class="modal-overlay" style="display:none;">
+        <div class="modal batch-action-modal">
+            <h2 style="margin-bottom:10px; font-size:16px;">📂 Folder Loaded — Choose Action</h2>
+            <div id="batchModalSummary" class="batch-summary-pill"></div>
+
+            <div class="batch-action-card">
+                <div class="batch-action-card-title">Option 1 — Analyze Entire Folder</div>
+                <button id="btnModalAnalyzeAll" class="btn" style="width:100%; justify-content:center; padding:9px; background:linear-gradient(135deg,#f97316,#ea580c); border:none; font-weight:700;" type="button">
+                    ⚡ Analyze All PDFs
+                </button>
+            </div>
+
+            <div class="batch-action-card">
+                <div class="batch-action-card-title">Option 2 — Analyze Number Range (XXXX-YY)</div>
+                <div class="range-inputs-row">
+                    <input type="number" id="modalRangeFrom" placeholder="From (YY)" min="0" step="1">
+                    <span style="color:var(--text-muted); font-weight:700;">→</span>
+                    <input type="number" id="modalRangeTo" placeholder="To (YY)" min="0" step="1">
+                </div>
+                <div id="modalRangeMatchInfo" class="range-match-info">Supports any digit length (e.g. 9 → 25 or 100 → 1250)</div>
+                <button id="btnModalAnalyzeRange" class="btn btn-success" style="width:100%; justify-content:center; padding:9px; font-weight:700;" type="button">
+                    🎯 Analyze Selected Range
+                </button>
+            </div>
+
+            <div style="display:flex; justify-content:flex-end;">
+                <button id="btnModalSkip" class="btn btn-outline" type="button">Browse Manually</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- DEDUCTION APPROVAL MODAL -->
+    <div id="deductionModal" class="modal-overlay" style="display:none;">
+        <div class="modal deduction-modal" style="width:460px; max-width:92vw; padding:20px;">
+            <h2 style="margin-bottom:6px; font-size:16px;">⚠ Clinical Audit — Review Flagged Items</h2>
+            <p style="font-size:11px; color:var(--text-muted); margin-bottom:14px;">Check items you want to DEDUCT from the claim acts. Unchecked items stay as extracted.</p>
+            <div id="deductionList" style="max-height:340px; overflow-y:auto; display:flex; flex-direction:column; gap:8px;"></div>
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeDeductionModal()" type="button">Cancel</button>
+                <button class="btn btn-danger" onclick="applySelectedDeductions()" type="button">✔ Apply Selected Deductions</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- SETTINGS MODAL (NO ORACLE SETTINGS) -->
+    <div id="settingsModal" class="modal-overlay" style="display:none;">
+        <div class="modal" style="width:520px; max-width:94vw; max-height:90vh; overflow-y:auto;">
+            <h2>⚙ Settings (Browser-Only)</h2>
+
+            <div class="field">
+                <label>Gemini API Key (saved locally in this browser)</label>
+                <input type="password" id="setGeminiKey" placeholder="AIza...">
+            </div>
+
+            <div class="field-row">
+                <div class="field">
+                    <label>Gemini Model</label>
+                    <select id="setGeminiModel" style="width:100%;">
+                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Default • Thinking Minimal)</option>
+                        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                        <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+                        <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label>Working Mode</label>
+                    <select id="setMode" style="width:100%;">
+                        <option value="full_analysis">Full Analysis (Clinical Audit)</option>
+                        <option value="data_entry">Data Entry (Summary Only)</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="section-label" style="margin:12px 0 8px;">Extraction Columns</div>
+            <div class="field-row">
+                <div class="field">
+                    <label>Description Col</label>
+                    <input type="text" id="setDescCol">
+                </div>
+                <div class="field">
+                    <label>Amount Col</label>
+                    <input type="text" id="setAmtCol">
+                </div>
+                <div class="field" style="max-width:110px;">
+                    <label>Consumables %</label>
+                    <input type="number" id="setConsPct" min="0" max="100" step="0.5">
+                </div>
+            </div>
+
+            <div class="section-label" style="margin:12px 0 8px;">Full Analysis &amp; Batch Settings</div>
+            <div class="field-row">
+                <div class="field">
+                    <label>Services Overhead %</label>
+                    <input type="number" id="setOverhead" min="0" max="100">
+                </div>
+                <div class="field">
+                    <label>Pre-Prompt Next N Files</label>
+                    <input type="number" id="setPreprompt" min="0" max="10">
+                </div>
+            </div>
+
+            <div class="field">
+                <label>Always-Deduct Tests (comma-separated)</label>
+                <input type="text" id="setAlwaysDeduct" placeholder="Procalcitonin, d dimer, vitamin D">
+            </div>
+
+            <div class="section-label" style="margin:14px 0 8px;">Corrections &amp; Local Cache (VPN Offline Work)</div>
+            <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--text-primary); margin-bottom:10px; cursor:pointer;">
+                <input type="checkbox" id="setClearOnExit" style="width:auto;">
+                <span>Auto-clear downloaded PDFs from browser storage on exit</span>
+            </label>
+            <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+                <button class="btn btn-sm btn-outline" onclick="exportCorrectionsJson()" type="button">⬇ Export corrections.json</button>
+                <button class="btn btn-sm btn-outline" onclick="document.getElementById('importCorrectionsInput').click()" type="button">⬆ Import corrections.json</button>
+                <input type="file" id="importCorrectionsInput" accept=".json,application/json" style="display:none;">
+                <button class="btn btn-sm btn-outline" onclick="resetCorrectionsToDefault()" type="button">↺ Reset Corrections</button>
+                <button class="btn btn-sm btn-danger" onclick="clearPdfBlobCache()" type="button">🗑 Clear PDF Bytes</button>
+                <button class="btn btn-sm btn-danger" onclick="wipeAllLocalCache()" type="button">🧹 Wipe All Cache</button>
+            </div>
+
+            <div class="modal-actions">
+                <button class="btn btn-outline" onclick="closeSettings()" type="button">Cancel</button>
+                <button class="btn" onclick="saveSettings()" type="button">Save Settings</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- DROPDOWN PORTAL FOR ACT SEARCH -->
+    <div id="actDropdown" class="act-dropdown" style="display:none;"></div>
+
+    <!-- STATUS BAR -->
+    <div class="status-bar" id="statusBar">Ready — Select a PDF folder to start</div>
+    </div> <!-- /#appRoot -->
+
+    <script src="defaults.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
