@@ -2701,19 +2701,94 @@ function folderMatchesQuery(folderName, query) {
     return l === q || l === `batch_${q}` || l.includes(q);
 }
 
+function extractDatePartsFromPath(relPath) {
+    const segs = String(relPath || "").split("/").filter(Boolean);
+    let year = null;
+    let month = null;
+    let day = null;
+
+    for (const s of segs) {
+        // YYYY-MM-DD or YYYY/MM/DD or DD-MM-YYYY
+        let m = s.match(/\b(20\d{2})[-_.\/](\d{1,2})[-_.\/](\d{1,2})\b/);
+        if (m) {
+            year = parseInt(m[1], 10); month = parseInt(m[2], 10); day = parseInt(m[3], 10);
+            continue;
+        }
+        m = s.match(/\b(\d{1,2})[-_.\/](\d{1,2})[-_.\/](20\d{2})\b/);
+        if (m) {
+            day = parseInt(m[1], 10); month = parseInt(m[2], 10); year = parseInt(m[3], 10);
+            continue;
+        }
+        // Pure year folder e.g. "2026"
+        m = s.match(/\b(20\d{2})\b/);
+        if (m && year === null) year = parseInt(m[1], 10);
+
+        // Named or numeric month folder e.g. "12" or "November"
+        const mNamed = parseMonthScore(s);
+        if (mNamed > 0) {
+            month = mNamed;
+        } else {
+            const mNum = s.trim().match(/^(0?[1-9]|1[0-2])(?:\b|[-_\s])/);
+            if (mNum && month === null && year !== null) month = parseInt(mNum[1], 10);
+        }
+    }
+    return { year, month, day };
+}
+
+function isFolderOlderThanCutoff(relPath, cutoffDate) {
+    if (!cutoffDate) return false;
+    const { year, month, day } = extractDatePartsFromPath(relPath);
+    if (year === null) return false;
+
+    const cY = cutoffDate.getFullYear();
+    const cM = cutoffDate.getMonth() + 1;
+    const cD = cutoffDate.getDate();
+
+    if (year < cY) return true;
+    if (year > cY) return false;
+    if (month !== null) {
+        if (month < cM) return true;
+        if (month > cM) return false;
+        if (day !== null && day < cD) return true;
+    }
+    return false;
+}
+
+function computeIncrementalCutoff(existingRows) {
+    let maxFolderMs = 0;
+    let maxIndexedMs = 0;
+    let maxBatchNum = -1;
+
+    for (const r of existingRows) {
+        if ((r.indexedAt || 0) > maxIndexedMs) maxIndexedMs = r.indexedAt;
+        if ((r.batchNum || -1) > maxBatchNum) maxBatchNum = r.batchNum;
+        const dp = extractDatePartsFromPath(r.relPath || r.name);
+        if (dp.year !== null) {
+            const d = new Date(dp.year, (dp.month ? dp.month - 1 : 11), dp.day || 28).getTime();
+            if (d > maxFolderMs && d <= Date.now() + 7 * 86400 * 1000) {
+                maxFolderMs = d;
+            }
+        }
+    }
+
+    const anchorMs = maxFolderMs || maxIndexedMs || Date.now();
+    const cutoffDate = new Date(anchorMs - 7 * 24 * 60 * 60 * 1000);
+    return { cutoffDate, maxBatchNum };
+}
+
 // Walks ONLY subdirectories up to depth 4, sorted newest -> oldest at every level, SKIPPING all files!
-async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "", incrementalNewOnly = false, existingPaths = null } = {}) {
+async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "", incrementalNewOnly = false, existingPaths = null, cutoffDate = null } = {}) {
     STATE.isDbIndexing = true;
     STATE.dbIndexCancelled = false;
     const stopBtn = document.getElementById("btnStopIndex");
     if (stopBtn) stopBtn.style.display = "inline-flex";
 
-    if (incrementalNewOnly && !existingPaths) {
+    if (incrementalNewOnly && (!existingPaths || !cutoffDate)) {
         const curRows = await getAllBatchIndexEntries();
-        existingPaths = new Set(curRows.map((r) => r.relPath));
+        if (!existingPaths) existingPaths = new Set(curRows.map((r) => r.relPath));
+        if (!cutoffDate) cutoffDate = computeIncrementalCutoff(curRows).cutoffDate;
     }
 
-    const currentYear = new Date().getFullYear();
     let totalIndexed = 0;
     let newAdded = 0;
     let totalEntriesSeen = 0;
@@ -2743,8 +2818,11 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                 totalEntriesSeen++;
 
                 if (entry.kind === "directory") {
-                    childDirs.push(entry);
                     const relPath = parentRelPath ? `${parentRelPath}/${entry.name}` : entry.name;
+                    if (incrementalNewOnly && cutoffDate && isFolderOlderThanCutoff(relPath, cutoffDate)) {
+                        continue;
+                    }
+                    childDirs.push(entry);
                     const alreadyInDb = existingPaths && existingPaths.has(relPath);
                     const tokens = extractBatchTokens(entry.name);
                     const record = {
@@ -2782,7 +2860,9 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                 }
 
                 if (localSeen % 20 === 0) {
-                    const verb = incrementalNewOnly ? `Checking new in "${curLabel}" (+${newAdded} new)` : `⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders`;
+                    const verb = incrementalNewOnly
+                        ? `🔄 New-only scan from ${cutoffDate.toISOString().slice(0, 10)}: "${curLabel}" (+${newAdded} new)`
+                        : `⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders`;
                     setStatus(verb, "var(--accent)");
                     await new Promise((r) => setTimeout(r, 0));
                 }
@@ -2800,23 +2880,22 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         let consecutiveKnownBatches = 0;
 
         for (const subHandle of childDirs) {
+            const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
+
             if (/\d{5,}/.test(subHandle.name)) {
-                if (incrementalNewOnly && existingPaths) {
-                    const rp = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
-                    if (existingPaths.has(rp)) consecutiveKnownBatches++;
+                if (incrementalNewOnly && existingPaths && existingPaths.has(relPath)) {
+                    consecutiveKnownBatches++;
+                } else {
+                    consecutiveKnownBatches = 0;
                 }
                 continue;
             }
 
-            const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
-
-            if (incrementalNewOnly && existingPaths) {
-                // Skip strictly past-year archive folders (e.g. 2021..currentYear-1) when updating new only
-                const yrMatch = subHandle.name.trim().match(/^(20\d{2})$/);
-                if (yrMatch && parseInt(yrMatch[1], 10) < currentYear && existingPaths.has(relPath)) {
-                    continue;
-                }
-                if (consecutiveKnownBatches >= 50) continue;
+            if (incrementalNewOnly && cutoffDate && isFolderOlderThanCutoff(relPath, cutoffDate)) {
+                continue;
+            }
+            if (incrementalNewOnly && consecutiveKnownBatches >= 15) {
+                break; // Stop walking older folders once well past known recent sequence
             }
 
             dirQueue.push({ dirHandle: subHandle, parentRelPath: relPath, depth: depth + 1, name: subHandle.name });
@@ -2853,7 +2932,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         if (stopBtn) stopBtn.style.display = "none";
     }
 
-    return { totalIndexed, newAdded, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled };
+    return { totalIndexed, newAdded, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled, cutoffDate };
 }
 
 async function updateNewFoldersOnly() {
@@ -2884,13 +2963,18 @@ async function updateNewFoldersOnly() {
         return;
     }
 
-    setStatus(`🔄 Checking newest folders in "${parentHandle.name}" for newly added batches...`, "var(--accent)");
-    const res = await walkParentDirectoryLatestFirst(parentHandle, { maxDepth: 4, incrementalNewOnly: true });
+    const curRows = await getAllBatchIndexEntries();
+    const existingPaths = new Set(curRows.map((r) => r.relPath));
+    const { cutoffDate } = computeIncrementalCutoff(curRows);
+    const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+
+    setStatus(`🔄 Scanning only folders from ${cutoffStr} onwards (latest + 1-week window)...`, "var(--accent)");
+    const res = await walkParentDirectoryLatestFirst(parentHandle, { maxDepth: 4, incrementalNewOnly: true, existingPaths, cutoffDate });
     const allRows = await getAllBatchIndexEntries();
     if (res.cancelled) {
-        setStatus(`⏹ Update stopped — added ${res.newAdded} new folder(s). Total DB: ${allRows.length}`, "var(--warning)");
+        setStatus(`⏹ Update stopped — +${res.newAdded} new folder(s) from ${cutoffStr} onwards. Total DB: ${allRows.length}`, "var(--warning)");
     } else {
-        setStatus(`✅ Incremental update done: +${res.newAdded} new folder(s) added! Total DB: ${allRows.length}`, "var(--success)");
+        setStatus(`✅ Incremental update (>= ${cutoffStr}): +${res.newAdded} new folder(s)! Total DB: ${allRows.length}`, "var(--success)");
     }
     if (document.getElementById("batchDbModal")?.style.display === "flex") {
         renderBatchDbModalList();
