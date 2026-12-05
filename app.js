@@ -6,6 +6,7 @@ const LS_DONE_KEY = "bp_v2_web_done";
 const LS_PENDING_WIPE_KEY = "bp_v2_pending_pdf_wipe";
 const LS_PDF_SIZE_MAP_KEY = "bp_v2_pdf_cache_sizes";
 const LS_RIGHT_PANEL_WIDTH_KEY = "bp_v2_right_panel_width";
+const LS_NO_CONS_KEY = "bp_v2_no_cons_active";
 const IDB_NAME = "BP_V2_WebCache";
 const IDB_VERSION = 4;
 const IDB_STORE = "analyses";
@@ -64,6 +65,8 @@ const STATE = {
     ramPdfBytes: 0,
     pendingPdfReads: new Map(), // pdfKey -> Promise<Uint8Array>
     parentSubfolderFiles: new Map(), // folderName -> File[] (for file:// session)
+    noConsActive: (() => { try { return localStorage.getItem("bp_v2_no_cons_active") === "1"; } catch (e) { return false; } })(),
+    savedConsPct: 10,
 };
 
 // ===== STORAGE HELPERS =====
@@ -1120,9 +1123,17 @@ function renderCurrentItemToEditor() {
     document.getElementById("inpApproval").value = item.approval || "";
     document.getElementById("inpIcd").value = formatICDCode(item.icd || "");
     document.getElementById("inpServiceType").value = item.service_type || "";
-    document.getElementById("inpConsPct").value = String(item.consumables_pct ?? 0);
 
-    // CONS toggle button
+    const consInp = document.getElementById("inpConsPct");
+    if (STATE.noConsActive) {
+        consInp.value = "0";
+        consInp.disabled = true;
+    } else {
+        consInp.disabled = false;
+        consInp.value = String(item.consumables_pct ?? 0);
+    }
+
+    // Global CONS toggle button state persists across all files
     updateNoConsButton(item);
 
     // Diagnosis banner
@@ -2302,26 +2313,21 @@ function renderActsTable(item) {
             });
         });
 
-        // 4. Deduct (right-aligned compact text showing -XX.XX or —)
+        // 4. Deduct (stored on act.deduction without altering act.amount; exported as a separate ACT row)
         const tdDed = document.createElement("td");
         tdDed.className = "editable deduct-cell";
         tdDed.textContent = ded > 0 ? `-${formatNum(ded)}` : "—";
-        tdDed.title = "Click to subtract a manual deduction";
+        tdDed.title = "Click to set deduction amount (exported as a separate Act row)";
         tdDed.addEventListener("click", () => {
-            startInlineCellEdit(tdDed, "", "number", (val) => {
-                const dVal = parseMoney(val);
-                if (!dVal || dVal <= 0) {
-                    renderActsTable(item);
-                    return;
-                }
-                const prevAmt = Number(act.amount) || 0;
-                act.amount = Math.max(0, Math.round((prevAmt - dVal) * 100) / 100);
-                act.deduction = Math.round(((Number(act.deduction) || 0) + dVal) * 100) / 100;
-                item.deductions_applied.push({
-                    item: act.mapped_act || act.original || "Manual Deduction",
-                    category: act.mapped_act,
-                    amount: dVal,
-                });
+            const initVal = ded > 0 ? String(ded) : "";
+            startInlineCellEdit(tdDed, initVal, "number", (val) => {
+                const raw = String(val ?? "").trim();
+                const dVal = raw === "" ? 0 : Math.max(0, parseMoney(raw));
+                const prevManual = Number(act._manualDed) || 0;
+                const otherDed = Math.max(0, (Number(act.deduction) || 0) - prevManual);
+                act._manualDed = Math.round(dVal * 100) / 100;
+                act.deduction = Math.round((otherDed + act._manualDed) * 100) / 100;
+                recalculateServicesOverhead(item);
                 renderActsTable(item);
                 renderDeductionNotesPanel(item);
             });
@@ -2446,6 +2452,44 @@ function closeDeductionModal() {
     document.getElementById("deductionModal").style.display = "none";
 }
 
+function recalculateServicesOverhead(item) {
+    if (!item || !Array.isArray(item.acts)) return 0;
+
+    // 1. Undo previous _overhead cleanly (idempotent)
+    for (const act of item.acts) {
+        if (act._overhead) {
+            act.deduction = Math.max(0, Math.round(((Number(act.deduction) || 0) - act._overhead) * 100) / 100);
+            delete act._overhead;
+        }
+    }
+    item.overhead_deducted = 0;
+
+    // 2. Sum non-consumable deductions (excluding overhead)
+    let nonConsDeductions = 0;
+    for (const act of item.acts) {
+        const isCons = String(act.mapped_act || "").toLowerCase().includes("consumable");
+        const ded = Number(act.deduction) || 0;
+        if (!isCons && ded > 0) {
+            nonConsDeductions += ded;
+        }
+    }
+
+    const overheadRate = (parseFloat(STATE.settings.overhead_rate) || 0) / 100;
+    if (overheadRate > 0 && nonConsDeductions > 0) {
+        const srvRow = item.acts.find((a) => String(a.mapped_act || "").toLowerCase() === "hospital services");
+        if (srvRow && srvRow.amount > 0) {
+            const avail = Math.max(0, (Number(srvRow.amount) || 0) - (Number(srvRow.deduction) || 0));
+            const ohAmt = Math.min(avail, Math.round(nonConsDeductions * overheadRate * 100) / 100);
+            if (ohAmt > 0) {
+                srvRow.deduction = Math.round(((Number(srvRow.deduction) || 0) + ohAmt) * 100) / 100;
+                srvRow._overhead = ohAmt;
+                item.overhead_deducted = ohAmt;
+            }
+        }
+    }
+    return item.overhead_deducted || 0;
+}
+
 function applySelectedDeductions() {
     if (STATE.currentIndex < 0) return;
     const item = STATE.files[STATE.currentIndex];
@@ -2454,15 +2498,27 @@ function applySelectedDeductions() {
     const selected = checks.map((c) => item.flagged_items[parseInt(c.dataset.flagIdx, 10)]).filter(Boolean);
 
     closeDeductionModal();
-    if (!selected.length) return;
 
-    let servicesOverheadBase = 0;
+    // Undo previous AI audit deductions & overhead so re-reviewing never double-deducts
+    for (const act of item.acts || []) {
+        if (act._auditDed) {
+            act.deduction = Math.max(0, Math.round(((Number(act.deduction) || 0) - act._auditDed) * 100) / 100);
+            delete act._auditDed;
+        }
+        if (act._overhead) {
+            act.deduction = Math.max(0, Math.round(((Number(act.deduction) || 0) - act._overhead) * 100) / 100);
+            delete act._overhead;
+        }
+    }
+    item.deductions_applied = [];
+    item.overhead_deducted = 0;
+
     for (const f of selected) {
         const dedAmt = Number(f.amount) || 0;
         if (dedAmt <= 0) continue;
         const catCanon = canonicalizeActName(f.category || "Hospital Laboratory services");
 
-        // Subtract from matching act (exact or partial case-insensitive match)
+        // Match target row (never subtract from targetRow.amount; track deduction only so export splits into 2 rows)
         let targetRow = item.acts.find((a) => a.mapped_act.toLowerCase() === catCanon.toLowerCase());
         if (!targetRow && catCanon.toLowerCase().includes("lab")) {
             targetRow = item.acts.find((a) => a.mapped_act.toLowerCase().includes("lab"));
@@ -2471,36 +2527,33 @@ function applySelectedDeductions() {
         }
 
         if (targetRow) {
-            targetRow.amount = Math.max(0, Math.round((targetRow.amount - dedAmt) * 100) / 100);
             targetRow.deduction = Math.round(((Number(targetRow.deduction) || 0) + dedAmt) * 100) / 100;
+            targetRow._auditDed = Math.round(((Number(targetRow._auditDed) || 0) + dedAmt) * 100) / 100;
         }
         item.deductions_applied.push({
             item: f.item_name || catCanon,
             category: targetRow ? targetRow.mapped_act : catCanon,
             amount: dedAmt,
         });
-        servicesOverheadBase += dedAmt;
     }
 
-    // 21% Overhead deduction from Hospital Services when Hospital Services row exists
-    const overheadRate = (parseFloat(STATE.settings.overhead_rate) || 0) / 100;
-    if (overheadRate > 0 && servicesOverheadBase > 0) {
-        const srvRow = item.acts.find((a) => a.mapped_act.toLowerCase() === "hospital services");
-        if (srvRow && srvRow.amount > 0) {
-            const ohAmt = Math.min(srvRow.amount, Math.round(servicesOverheadBase * overheadRate * 100) / 100);
-            srvRow.amount = Math.max(0, Math.round((srvRow.amount - ohAmt) * 100) / 100);
-            srvRow.deduction = Math.round(((Number(srvRow.deduction) || 0) + ohAmt) * 100) / 100;
-            item.overhead_deducted = Math.round(((item.overhead_deducted || 0) + ohAmt) * 100) / 100;
-        }
-    }
-
+    recalculateServicesOverhead(item);
     renderActsTable(item);
     renderDeductionNotesPanel(item);
-    setStatus(`Applied ${selected.length} clinical deduction(s)`, "var(--success)");
+    setStatus(
+        selected.length
+            ? `Applied ${selected.length} clinical deduction(s) + ${item.overhead_deducted > 0 ? `overhead ${item.overhead_deducted.toFixed(2)} ` : ""}(exported as separate rows)`
+            : "Cleared clinical audit deductions",
+        "var(--success)"
+    );
 }
 
 // ===== CONSUMABLES RANDOMIZATION & FINALIZATION MATH =====
 function applyRandomizedConsumablesPct(item) {
+    if (STATE.noConsActive) {
+        item.consumables_pct = 0;
+        return;
+    }
     const basePct = parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 0;
     if (basePct <= 0) {
         item.consumables_pct = 0;
@@ -2511,21 +2564,42 @@ function applyRandomizedConsumablesPct(item) {
 }
 
 function toggleNoCons() {
-    if (STATE.currentIndex < 0) return;
-    const item = STATE.files[STATE.currentIndex];
-    item.skip_finalize = !item.skip_finalize;
+    STATE.noConsActive = !STATE.noConsActive;
+    try { localStorage.setItem(LS_NO_CONS_KEY, STATE.noConsActive ? "1" : "0"); } catch (e) { /* ignore */ }
+
+    const inp = document.getElementById("inpConsPct");
+    const item = STATE.currentIndex >= 0 ? STATE.files[STATE.currentIndex] : null;
+    if (STATE.noConsActive) {
+        const curPct = parseFloat(inp.value);
+        if (!Number.isNaN(curPct) && curPct > 0) STATE.savedConsPct = curPct;
+        inp.value = "0";
+        inp.disabled = true;
+        if (item) item.consumables_pct = 0;
+        setStatus("🚫 Consumables deduction DISABLED (persists across files) — F1 will Apply ICD & Save", "var(--warning)");
+    } else {
+        inp.disabled = false;
+        const restorePct = (item && item.consumables_pct > 0)
+            ? item.consumables_pct
+            : (STATE.savedConsPct || parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 10);
+        inp.value = String(restorePct);
+        if (item) item.consumables_pct = restorePct;
+        setStatus("🧴 Consumables deduction re-enabled across files", "var(--success)");
+    }
     updateNoConsButton(item);
 }
 
-function updateNoConsButton(item) {
+function updateNoConsButton() {
     const btn = document.getElementById("btnNoCons");
-    if (item && item.skip_finalize) {
+    if (!btn) return;
+    if (STATE.noConsActive) {
         btn.style.background = "var(--danger)";
         btn.style.color = "#fff";
+        btn.style.borderColor = "var(--danger)";
         btn.textContent = "🚫 NO CONS";
     } else {
         btn.style.background = "";
         btn.style.color = "";
+        btn.style.borderColor = "";
         btn.textContent = "🧴 CONS";
     }
 }
@@ -2548,34 +2622,69 @@ function finalizeActsForExport(item) {
     item.approval = document.getElementById("inpApproval").value.trim();
     item.icd = formatICDCode(document.getElementById("inpIcd").value.trim());
     item.service_type = document.getElementById("inpServiceType").value.trim();
-    item.consumables_pct = parseFloat(document.getElementById("inpConsPct").value) || 0;
+    if (STATE.noConsActive) {
+        item.consumables_pct = 0;
+    } else {
+        item.consumables_pct = parseFloat(document.getElementById("inpConsPct").value) || 0;
+    }
 
-    // Group case-insensitively across all rows using canonical names
-    const summed = new Map(); // lowerName -> { name, amount }
+    // Group case-insensitively & track remaining vs deducted cleanly (matching desktop exportAHK)
+    const pct = STATE.noConsActive ? 0 : ((item.consumables_pct || 0) / 100);
+    const actsMap = new Map();
+    let consTotal = 0;
+    let consManualDeduct = 0;
+
     for (const act of item.acts || []) {
         const canon = canonicalizeActName(act.mapped_act);
         if (!canon) continue;
         const lower = canon.toLowerCase();
+        const isCons = lower.includes("consumable");
         const amt = Number(act.amount) || 0;
-        if (!summed.has(lower)) {
-            summed.set(lower, { name: canon, amount: amt });
+        const ded = Number(act.deduction) || 0;
+
+        if (isCons) {
+            consTotal += amt;
+            consManualDeduct += ded;
         } else {
-            summed.get(lower).amount = Math.round((summed.get(lower).amount + amt) * 100) / 100;
+            if (!actsMap.has(lower)) actsMap.set(lower, { name: canon, remaining: 0, deducted: 0 });
+            const bucket = actsMap.get(lower);
+            bucket.remaining += Math.max(0, amt - ded);
+            bucket.deducted += ded;
         }
     }
 
-    const consPct = item.consumables_pct;
-    const finalized = [];
-    for (const entry of summed.values()) {
-        let amt = entry.amount;
-        if (entry.name.toLowerCase() === "hospital consumables" && consPct > 0 && amt > 0) {
-            amt = Math.round(amt * (1 - consPct / 100) * 100) / 100;
+    if (consTotal > 0) {
+        const afterManual = Math.max(0, consTotal - consManualDeduct);
+        const pctDeduct = afterManual * pct;
+        actsMap.set("hospital consumables", {
+            name: canonicalizeActName("Hospital Consumables") || "Hospital Consumables",
+            remaining: afterManual - pctDeduct,
+            deducted: pctDeduct + consManualDeduct,
+        });
+    }
+
+    const mainNonCons = [];
+    const mainCons = [];
+    const deductNonCons = [];
+    const deductCons = [];
+
+    for (const entry of actsMap.values()) {
+        const isCons = entry.name.toLowerCase().includes("consumable");
+        const rem = Math.round(entry.remaining * 100) / 100;
+        const ded = Math.round(entry.deducted * 100) / 100;
+        if (rem > 0) {
+            const row = { name: entry.name, amount: rem };
+            if (isCons) mainCons.push(row);
+            else mainNonCons.push(row);
         }
-        if (amt > 0) {
-            finalized.push({ name: entry.name, amount: Math.round(amt * 100) / 100 });
+        if (ded > 0) {
+            const row = { name: entry.name, amount: ded };
+            if (isCons) deductCons.push(row);
+            else deductNonCons.push(row);
         }
     }
-    return finalized;
+
+    return [...mainNonCons, ...mainCons, ...deductNonCons, ...deductCons];
 }
 
 // ===== FINALIZE & CLIPBOARD EXPORT FOR UNIFIED AHK =====
@@ -2590,7 +2699,7 @@ async function finalizeAndExport() {
         "BP_AHK_DATA|",
         `HEADER|${claimCode}|${item.icd}|${svcCode}|${item.approval}`,
     ];
-    if (item.skip_finalize) {
+    if (STATE.noConsActive || item.skip_finalize) {
         lines.push("SKIP_FINALIZE");
     }
     for (const act of finalizedActs) {
@@ -2689,13 +2798,14 @@ function renderDeductionNotesPanel(item) {
 
     const deds = item.deductions_applied || [];
     const oh = item.overhead_deducted || 0;
-    if (!deds.length && oh <= 0) {
+    const rowDedSum = (item.acts || []).reduce((s, a) => s + (Number(a.deduction) || 0), 0);
+    if (!deds.length && oh <= 0 && rowDedSum <= 0) {
         panel.style.display = "none";
         item.deduction_notes = "";
         return;
     }
 
-    const totalDed = deds.reduce((s, d) => s + (Number(d.amount) || 0), 0) + oh;
+    const totalDed = Math.max(rowDedSum, deds.reduce((s, d) => s + (Number(d.amount) || 0), 0) + oh);
     const grouped = new Map();
     for (const d of deds) {
         const k = d.category || "Other";
@@ -4136,6 +4246,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     initAuthGate();
     applyModeUI();
     initResizer();
+
+    document.addEventListener("keydown", (e) => {
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        const openModals = ["settingsModal", "batchDbModal", "preLoadBatchModal", "batchActionModal", "deductionModal"]
+            .some((id) => document.getElementById(id)?.style.display === "flex");
+        if (openModals || document.getElementById("authGateOverlay")?.style.display !== "none") return;
+
+        if (e.key === "ArrowRight") {
+            e.preventDefault();
+            if (STATE.currentIndex >= 0 && STATE.currentIndex + 1 < STATE.files.length) {
+                selectFile(STATE.currentIndex + 1);
+            }
+        } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            if (STATE.currentIndex > 0) {
+                selectFile(STATE.currentIndex - 1);
+            }
+        }
+    });
+
+    // Restore persistent NO CONS button visual state at startup
+    updateNoConsButton();
+    if (STATE.noConsActive) {
+        const consInp = document.getElementById("inpConsPct");
+        if (consInp) { consInp.value = "0"; consInp.disabled = true; }
+    }
 
     // Finish any interrupted wipe-on-exit before showing cache stats
     try {
