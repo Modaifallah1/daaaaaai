@@ -49,6 +49,8 @@ const STATE = {
     priorityDownloadIdx: null,
     isDbIndexing: false,
     dbIndexCancelled: false,
+    activeDirHandle: null,
+    activeBatchRelPath: "",
     liveIndexedFolders: new Map(), // relPath -> record (instant search during active scan)
     liveSearchTarget: "",
     inMemoryCache: new Map(),
@@ -267,6 +269,92 @@ async function refreshCacheStats() {
     }
 }
 
+async function readFileWithProgress(fileObj, onProgress) {
+    if (typeof fileObj.stream !== "function") {
+        return new Uint8Array(await fileObj.arrayBuffer());
+    }
+    const reader = fileObj.stream().getReader();
+    const chunks = [];
+    let received = 0;
+    let lastReport = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) {
+                chunks.push(value);
+                received += value.byteLength;
+                const now = Date.now();
+                if (onProgress && (now - lastReport >= 350 || (fileObj.size > 0 && received >= fileObj.size))) {
+                    lastReport = now;
+                    onProgress(received, fileObj.size || 0);
+                }
+            }
+        }
+    } finally {
+        try { reader.releaseLock(); } catch (e) { /* ignore */ }
+    }
+    if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+        return chunks[0];
+    }
+    const merged = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return merged;
+}
+
+async function refreshItemFileHandle(item) {
+    if (!STATE.activeDirHandle && STATE.activeBatchRelPath) {
+        const parentHandle = await loadParentHandle();
+        if (parentHandle) {
+            try {
+                STATE.activeDirHandle = await resolveBatchHandleByPath(parentHandle, STATE.activeBatchRelPath);
+            } catch (e) { /* ignore */ }
+        }
+    }
+    if (!STATE.activeDirHandle) return item.handle || null;
+
+    // 1. Direct lookup on current directory handle
+    try {
+        const fresh = await STATE.activeDirHandle.getFileHandle(item.name);
+        if (fresh) {
+            item.handle = fresh;
+            return fresh;
+        }
+    } catch (err) {
+        // 2. If directory handle went stale over SMB/VPN, re-resolve from parent_dir
+        if (STATE.activeBatchRelPath) {
+            try {
+                const parentHandle = await loadParentHandle();
+                if (parentHandle) {
+                    STATE.activeDirHandle = await resolveBatchHandleByPath(parentHandle, STATE.activeBatchRelPath);
+                    const fresh = await STATE.activeDirHandle.getFileHandle(item.name);
+                    if (fresh) {
+                        item.handle = fresh;
+                        return fresh;
+                    }
+                }
+            } catch (resolveErr) { /* fall through to case-insensitive scan */ }
+        }
+    }
+
+    // 3. Fallback: case-insensitive scan of active directory entries
+    try {
+        const targetLower = item.name.toLowerCase();
+        for await (const entry of STATE.activeDirHandle.values()) {
+            if (entry.kind === "file" && entry.name.toLowerCase() === targetLower) {
+                item.handle = entry;
+                return entry;
+            }
+        }
+    } catch (scanErr) { /* ignore */ }
+
+    return item.handle || null;
+}
+
 async function ensurePdfBytes(item, { quiet = false } = {}) {
     const pdfKey = makePdfBlobKey(item.name);
 
@@ -287,12 +375,13 @@ async function ensurePdfBytes(item, { quiet = false } = {}) {
         const idbBytes = await getCachedPdfBlob(item.name);
         if (idbBytes) {
             item.cachedLocal = true;
+            item.error = "";
             const idx = STATE.files.indexOf(item);
             if (idx >= 0) updateSidebarRowDot(idx);
             return idbBytes;
         }
 
-        // 4. Read from disk / VPN share with retries
+        // 4. Read from disk / VPN share with fresh handle + streaming retries
         const idx = STATE.files.indexOf(item);
         const prevDot = item.dotState;
         const restoreDot = (prevDot === "idle" || prevDot === "error") ? "idle" : prevDot;
@@ -307,15 +396,22 @@ async function ensurePdfBytes(item, { quiet = false } = {}) {
         let lastErr = null;
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                const fileObj = item.file || (item.handle ? await item.handle.getFile() : null);
+                if (attempt > 0 && (item.handle || STATE.activeDirHandle)) {
+                    await refreshItemFileHandle(item);
+                }
+                const fileObj = item.handle ? await item.handle.getFile() : item.file;
                 if (!fileObj) throw new Error("No file handle available");
-                item.file = fileObj;
-                const ab = await fileObj.arrayBuffer();
-                const uint8 = new Uint8Array(ab);
+
+                const uint8 = await readFileWithProgress(fileObj, quiet ? null : (loaded, total) => {
+                    const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+                    const totalText = total > 0 ? ` / ${(total / (1024 * 1024)).toFixed(1)} MB` : " MB";
+                    setStatus(`⬇ Downloading ${item.name}... ${loadedMb}${totalText}`, "var(--accent)");
+                });
                 if (!uint8.byteLength) throw new Error("Empty PDF buffer");
                 await putCachedPdfBlob(item.name, uint8);
                 item.cachedLocal = true;
-                if (item.dotState === "downloading") item.dotState = restoreDot;
+                item.error = "";
+                if (item.dotState === "downloading" || item.dotState === "error") item.dotState = restoreDot;
                 if (idx >= 0) updateSidebarRowDot(idx);
                 return uint8;
             } catch (err) {
@@ -325,9 +421,14 @@ async function ensurePdfBytes(item, { quiet = false } = {}) {
                 }
             }
         }
-        if (item.dotState === "downloading") item.dotState = "error";
+        const errMsg = lastErr?.message || String(lastErr || `Failed reading ${item.name}`);
+        item.error = errMsg;
+        if (item.dotState === "downloading" || item.dotState === "idle") item.dotState = "error";
         if (idx >= 0) updateSidebarRowDot(idx);
-        throw lastErr || new Error(`Failed reading ${item.name}`);
+        if (!quiet) {
+            setStatus(`⚠ Failed opening ${item.name} from VPN share: ${errMsg}`, "var(--danger)");
+        }
+        throw lastErr || new Error(errMsg);
     })();
 
     STATE.pendingPdfReads.set(pdfKey, readPromise);
@@ -584,7 +685,7 @@ async function selectFolder() {
                 }
                 return;
             }
-            loadFolderFiles(dirHandle.name, entries);
+            loadFolderFiles(dirHandle.name, entries, { dirHandle, relPath: "" });
             return;
         } catch (err) {
             if (err && err.name === "AbortError") {
@@ -684,9 +785,11 @@ function createEmptyFileState(entry) {
     };
 }
 
-async function loadFolderFiles(folderName, rawEntries) {
+async function loadFolderFiles(folderName, rawEntries, { dirHandle = null, relPath = "" } = {}) {
     cancelBatchRun();
     STATE.prepromptGeneration++;
+    STATE.activeDirHandle = dirHandle;
+    STATE.activeBatchRelPath = relPath || "";
     STATE.folderName = folderName;
     rawEntries.sort((a, b) => naturalCompare(a.name, b.name));
 
@@ -725,6 +828,8 @@ function clearFolder() {
     cancelBatchRun();
     STATE.isBatchRunning = false;
     STATE.prepromptGeneration++;
+    STATE.activeDirHandle = null;
+    STATE.activeBatchRelPath = "";
     STATE.folderName = "";
     STATE.files = [];
     STATE.currentIndex = -1;
@@ -926,15 +1031,15 @@ async function selectFile(idx, { skipPreprompt = false } = {}) {
     }
 
     renderCurrentItemToEditor();
-    await loadPdfViewer(item);
+    const viewerOk = await loadPdfViewer(item);
 
     // Pop open Clinical Audit modal if this batch-analyzed claim still has unreviewed flagged items
     if (mode !== "data_entry" && item.flagged_items.length > 0 && !item.deductions_reviewed) {
         showDeductionModal(item);
     }
 
-    // Trigger sequential background preloading + pre-prompting of next N files
-    if (!skipPreprompt && (STATE.settings.preprompt_count || 0) > 0 && !STATE.isBatchRunning) {
+    // Trigger sequential background preloading + pre-prompting only if active PDF loaded cleanly
+    if (viewerOk && !skipPreprompt && (STATE.settings.preprompt_count || 0) > 0 && !STATE.isBatchRunning) {
         prepromptNextFiles(idx);
     }
 }
@@ -1032,7 +1137,7 @@ async function loadPdfViewer(item) {
 
     if (!window.pdfjsLib) {
         placeholder.textContent = "PDF.js library failed to load.";
-        return;
+        return false;
     }
 
     placeholder.textContent = item.cachedLocal
@@ -1046,7 +1151,7 @@ async function loadPdfViewer(item) {
         // Abort if user switched files while loading
         if (STATE.currentIndex < 0 || STATE.files[STATE.currentIndex].name !== item.name) {
             pdfDoc.destroy();
-            return;
+            return false;
         }
 
         STATE.activePdfDoc = pdfDoc;
@@ -1057,9 +1162,11 @@ async function loadPdfViewer(item) {
         placeholder.style.display = "none";
         scrollEl.style.display = "flex";
         await buildPdfPageSlots(pdfDoc);
+        return true;
     } catch (err) {
         placeholder.style.display = "flex";
         placeholder.textContent = `Failed to open PDF: ${err.message || err}`;
+        return false;
     }
 }
 
@@ -3096,13 +3203,13 @@ async function resolveBatchHandleByPath(parentHandle, relPath) {
 
 async function openBatchRecord(rec) {
     if (rec.handle) {
-        await openBatchDirectoryHandle(rec.handle, rec.name);
+        await openBatchDirectoryHandle(rec.handle, rec.name, rec.relPath);
         return true;
     }
     if (STATE.parentSubfolderFiles.has(rec.relPath)) {
         const files = STATE.parentSubfolderFiles.get(rec.relPath);
         closeBatchDbModal();
-        await loadFolderFiles(rec.name, files.map((f) => ({ name: f.name, file: f, handle: null })));
+        await loadFolderFiles(rec.name, files.map((f) => ({ name: f.name, file: f, handle: null })), { dirHandle: null, relPath: rec.relPath });
         return true;
     }
     const parentHandle = await loadParentHandle();
@@ -3117,7 +3224,7 @@ async function openBatchRecord(rec) {
                 const resolved = await resolveBatchHandleByPath(parentHandle, rec.relPath);
                 rec.handle = resolved;
                 await saveBatchIndexEntries([rec]); // cache resolved handle for future
-                await openBatchDirectoryHandle(resolved, rec.name);
+                await openBatchDirectoryHandle(resolved, rec.name, rec.relPath);
                 return true;
             } catch (err) {
                 setStatus(`Cannot resolve "${rec.relPath}" under "${parentHandle.name}": ${err.message || err}`, "var(--danger)");
@@ -3129,7 +3236,7 @@ async function openBatchRecord(rec) {
     return false;
 }
 
-async function openBatchDirectoryHandle(dirHandle, displayName) {
+async function openBatchDirectoryHandle(dirHandle, displayName, relPath = "") {
     let perm = await dirHandle.queryPermission({ mode: "read" });
     if (perm !== "granted") {
         perm = await dirHandle.requestPermission({ mode: "read" });
@@ -3151,7 +3258,7 @@ async function openBatchDirectoryHandle(dirHandle, displayName) {
         return;
     }
     closeBatchDbModal();
-    await loadFolderFiles(displayName, pdfEntries);
+    await loadFolderFiles(displayName, pdfEntries, { dirHandle, relPath });
 }
 
 async function setParentFolder() {
