@@ -1485,21 +1485,33 @@ From the Approval Letter page(s):
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 PART 2: INVOICE SUMMARY EXTRACTION
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-Find the FINAL Hospital Invoice Summary page (the summary table before detailed breakdown pages, usually showing "الاجمالي" / total invoice).
-From the summary table, extract every service line item:
+Find the FINAL Hospital Invoice Summary table (usually showing "الإجمالى" / subtotal and "اجمالى المستحق" / final total).
+⚠️ CRITICAL — BRING SUMMARY TABLE EXACTLY AS IS (INCLUDING LINES BELOW INTERMEDIATE SUBTOTALS):
+- Extract EVERY category/charge line item with Sponsor Net > 0 from the summary table AND any charge rows listed immediately below an intermediate "الإجمالى" subtotal before "اجمالى المستحق" (Final Total), including:
+  * "المصروفات الإدارية" / "مصاريف إدارية" / "الدمغة" / Admin fees / Stamp duty -> "Hospital Administration Fees"
+  * "خدمات" / "خدمات عامة" / "خدمات مستشفى" / "خدمة فندقية" / "Hospital Services" -> "Hospital Services"
+  * "الأدوية" / "الأدوية والمستلزمات الطبية" / Medications / Consumables -> extract every positive summary line!
 - Use amount column "${amtCol}" ("تحمل الجهة" / Sponsor Net share) — NOT Total Before Discount, NOT Discount, NOT Patient Share ("تحمل المريض").
-- IMPORTANT EXCEPTION FOR AS-SALAM HOSPITAL (مستشفى السلام الدولي): If the invoice is from As-Salam Hospital AND has columns "الاجمالى" (Total) and "تحمل المريض" (Patient Share) WITHOUT a pre-calculated Sponsor Net column, calculate Sponsor Net = Total - Patient Share for each item. Note also any Contract Discount percentage at the bottom.
-- SKIP any service line item whose net sponsor amount is 0 (0.00). Omit zero-amount rows completely.
-- Also look for any general/contract discount line or stamp on the summary page and report it as "contract_discount_pct" (number, e.g., 15 for 15%, or 0 if already deducted per-row or none). Do NOT double-deduct if rows already show discounted Sponsor Net.
+- IMPORTANT EXCEPTION FOR AS-SALAM HOSPITAL (مستشفى السلام الدولي): If the invoice is from As-Salam Hospital AND has columns "الاجمالى" (Total) and "تحمل المريض" (Patient Share) WITHOUT a pre-calculated Sponsor Net column, calculate Sponsor Net = Total - Patient Share for each item.
+- SKIP any service line item whose net sponsor amount is 0 (0.00). Omit zero-amount rows completely. Do NOT include Subtotal ("الإجمالى") or Final Total ("اجمالى المستحق") rows as acts.
+- ⚠️ ADDITIONS / MARKUPS vs CONTRACT DISCOUNTS ("نسبة X% طبقا للعقد" / "خصم تعاقد"):
+  * Look at the FINAL due total ("اجمالى المستحق" / "ما يتحمله التعاقد" / "صافي الفاتورة").
+  * If a percentage row below the subtotal ADDS to the final total (final_contract_amount > subtotal, e.g. Subtotal 2,620 + 10% contract addition 262 + 12% admin 345.6 + Meds 1,635.09 = Final 4,862.69): it is a FEE/MARKUP, NOT a discount! Set "contract_discount": 0, "contract_discount_pct": 0, and extract positive fee rows (e.g. contract addition / "Hospital Services", admin fees / "Hospital Administration Fees") so sum(acts) matches final_contract_amount!
+  * ONLY set "contract_discount" > 0 (and/or "contract_discount_pct" > 0) if the invoice explicitly SUBTRACTS a contract discount such that final_contract_amount < invoice_gross_total AND the row amounts above are still pre-discount. Do NOT double-deduct if rows already show discounted Sponsor Net.
+- Report "invoice_summary":
+  * "invoice_gross_total": total before contract discount (float, 0 if none)
+  * "contract_discount": subtracted contract discount value in currency (0 if none or if percentage was an addition!)
+  * "final_contract_amount": final net amount due by sponsor/company ("اجمالى المستحق" / "ما يتحمله التعاقد" / "صافي الفاتورة")
+- ⚠️ SELF-AUDIT BEFORE OUTPUT: Verify that sum(amount for all extracted acts) matches final_contract_amount (if shown)!
 - For each line item extract:
-  - original: Exact Arabic/English description from "${descCol}" or "البند" / "البيان".
+  - original: Exact Arabic/English description from "${descCol}" or "البند" / "البيان" / "نوع الإجراء".
   - mapped_act: MUST be mapped strictly to ONE of the 25 Valid Act Names below.
   - amount: Numeric Sponsor Net amount (float).
 
 CRITICAL MAPPING RULES:
 1. Services vs Admin Fees:
    - "خدمات" / "خدمات عامة" / "خدمات مستشفى" / "خدمة فندقية" / "Hospital Services" -> "Hospital Services"
-   - "رسم ادارى" / "مصاريف ادارية" / "دمغة" / "اشراف اداري" / "فتح ملف" -> "Hospital Administration Fees"
+   - "رسم ادارى" / "مصاريف ادارية" / "المصروفات الإدارية" / "دمغة" / "اشراف اداري" / "فتح ملف" -> "Hospital Administration Fees"
 2. Medical Care vs Surgical Care:
    - "رعاية طبية" / "اشراف طبي" / "زيارات" / "متابعة" / "كشف" -> "hospital medical supervision-IP"
    - "اتعاب جراح" / "فريق جراحي" / "جراحة" / "تخدير" -> check exact Surgical/Anesthesia act
@@ -1536,6 +1548,11 @@ OUTPUT FORMAT (STRICT VALID JSON ONLY — NO MARKDOWN CODE FENCES)
   "diagnosis": "Short clinical diagnosis",
   "patient_name": "...",
   "report_patient_name": "...",
+  "invoice_summary": {
+    "invoice_gross_total": 1500.00,
+    "contract_discount": 0,
+    "final_contract_amount": 1500.00
+  },
   "contract_discount_pct": 0,
   "clinical_warning": "",
   "acts": [
@@ -1571,19 +1588,21 @@ EXTRACT CAREFULLY:
    - "icd_code": ICD-10 diagnosis code from approval/discharge report.
    - "service_type": normalize to HOS-IP-SRV, HOS-IP-CI, HOS-IP-CR, HOS-IP-PRX, or HOS-ICU-SRV.
    - "diagnosis": brief diagnosis text.
-2. From the FINAL Hospital Invoice Summary table:
+2. From the FINAL Hospital Invoice Summary table (including charges listed below an intermediate "الإجمالى" subtotal before "اجمالى المستحق"):
+   - Extract EVERY positive summary line AND below-subtotal fees/items (e.g. "المصروفات الإدارية", "الدمغة", "الأدوية والمستلزمات الطبية", "Hospital Services"). Do NOT omit non-medical charges!
    - Look at column "${amtCol}" ("تحمل الجهة" / Sponsor Net share). Do NOT use Total Before Discount, Discount, or Patient Share ("تحمل المريض").
    - IMPORTANT EXCEPTION FOR AS-SALAM HOSPITAL (مستشفى السلام الدولي): If As-Salam invoice lacks a Sponsor Net column and only shows Total ("الاجمالى") minus Patient Share ("تحمل المريض"), subtract Patient Share from Total per item.
-   - SKIP all zero-amount rows (amount == 0).
-   - Report "contract_discount_pct" ONLY if an un-applied percentage discount appears at the bottom summary after row subtotals (e.g. "خصم تعاقد 15%"), otherwise 0.
+   - SKIP all zero-amount rows (amount == 0) and SKIP Subtotal/Total rows ("الإجمالى", "اجمالى المستحق").
+   - ADDITIONS vs DISCOUNTS: If a percentage below subtotal ADDS to final total (final_contract_amount > subtotal), set "contract_discount": 0 and "contract_discount_pct": 0 and include added charges so sum(acts) equals final_contract_amount. Only report contract_discount > 0 when final_contract_amount < invoice_gross_total AND row amounts are pre-discount.
+   - SELF-AUDIT: Verify sum(acts) matches final_contract_amount.
    - For each summary line item:
-     * "original": description from "${descCol}" / "البند".
+     * "original": description from "${descCol}" / "البند" / "نوع الإجراء".
      * "mapped_act": map strictly to one of the 25 Valid Act Names below.
      * "amount": float.
 
 CRITICAL MAPPING RULES:
 - "خدمات" / "خدمات عامة" / "خدمات مستشفى" / "خدمة فندقية" -> "Hospital Services"
-- "رسم ادارى" / "مصاريف ادارية" / "دمغة" / "فتح ملف" -> "Hospital Administration Fees"
+- "رسم ادارى" / "مصاريف ادارية" / "المصروفات الإدارية" / "دمغة" / "فتح ملف" -> "Hospital Administration Fees"
 - "رعاية طبية" / "اشراف طبي" / "زيارات" -> "hospital medical supervision-IP"
 
 25 VALID ACT NAMES (exact spelling):
@@ -1597,6 +1616,11 @@ OUTPUT FORMAT (STRICT JSON ONLY — NO MARKDOWN):
   "diagnosis": "",
   "patient_name": "",
   "report_patient_name": "",
+  "invoice_summary": {
+    "invoice_gross_total": 1500.00,
+    "contract_discount": 0,
+    "final_contract_amount": 1500.00
+  },
   "contract_discount_pct": 0,
   "clinical_warning": "",
   "acts": [
@@ -1684,20 +1708,74 @@ function applyCorrectionAndCanonicalize(acts) {
     }).filter((a) => a.amount > 0);
 }
 
-// Mirrors ai_extractor.py _distribute_contract_discount with double-discount guard!
-function distributeContractDiscount(acts, contractDiscountPct, flaggedItems) {
+// Mirrors ai_extractor.py _distribute_contract_discount with double-discount & addition/consumables guards!
+function distributeContractDiscount(acts, invoiceSummary, contractDiscountPct, flaggedItems) {
+    if (!acts || acts.length === 0) return acts;
+
+    const sumObj = (invoiceSummary && typeof invoiceSummary === "object") ? invoiceSummary : {};
+    const grossTotal = parseMoney(sumObj.invoice_gross_total || 0);
+    const discountCurrency = parseMoney(sumObj.contract_discount || 0);
+    const finalNet = parseMoney(sumObj.final_contract_amount || 0);
     const pct = parseFloat(contractDiscountPct) || 0;
-    if (pct <= 0 || !acts || acts.length === 0) return acts;
 
-    // Guard: if any act is already net / Dar El-Orouba discounted or if ratio already matches, skip or apply carefully.
-    // Specifically: only apply if pct > 0 and pct < 90; also protect against Dar El-Orouba "تحمل الجهة" already discounted cases
-    // where Gemini misreads summary footer discount %.
+    const isCons = (a) => String(a.mapped_act || "").toLowerCase().includes("consumables");
+    let originalSum = 0;
+    let consumablesSum = 0;
+    for (const a of acts) {
+        const val = parseMoney(a.amount !== undefined ? a.amount : (a.net_amount || 0));
+        originalSum += val;
+        if (isCons(a)) consumablesSum += val;
+    }
+
+    // Never subtract a discount if invoice final total is GREATER than or equal to extracted sum (e.g. fees/markups added!)
+    if (finalNet > 0) {
+        const diffFromFinal = originalSum - finalNet;
+        if (diffFromFinal <= 1.0) {
+            return acts;
+        }
+        const effectiveDiscount = discountCurrency > 0 ? discountCurrency : (pct > 0 ? originalSum * (pct / 100) : 0);
+        const looksUndiscounted = (effectiveDiscount > 0)
+            && (diffFromFinal >= effectiveDiscount * 0.8)
+            && (grossTotal <= 0 || originalSum >= grossTotal - Math.max(5.0, grossTotal * 0.02));
+        if (!looksUndiscounted) return acts;
+
+        const nonConsSum = originalSum - consumablesSum;
+        const targetNonCons = finalNet - consumablesSum;
+        if (nonConsSum <= 0 || targetNonCons <= 0) return acts;
+
+        const factor = targetNonCons / nonConsSum;
+        let running = 0;
+        const adjusted = acts.map((a) => {
+            const val = parseMoney(a.amount !== undefined ? a.amount : (a.net_amount || 0));
+            const nextAmt = isCons(a) ? Math.round(val * 100) / 100 : Math.round(val * factor * 100) / 100;
+            running += nextAmt;
+            return { ...a, amount: nextAmt };
+        });
+        const diff = Math.round((finalNet - running) * 100) / 100;
+        if (diff !== 0) {
+            const nonCons = adjusted.filter((a) => !isCons(a));
+            const pool = nonCons.length ? nonCons : adjusted;
+            const largest = pool.reduce((best, x) => (x.amount > best.amount ? x : best), pool[0]);
+            largest.amount = Math.round((largest.amount + diff) * 100) / 100;
+        }
+        if (Array.isArray(flaggedItems)) {
+            for (const f of flaggedItems) {
+                const amt = parseFloat(f.amount) || 0;
+                if (amt > 0) f.amount = Math.round(amt * factor * 100) / 100;
+            }
+        }
+        return adjusted;
+    }
+
+    if (pct <= 0 || pct >= 90) return acts;
     const factor = 1 - pct / 100;
-    const adjusted = acts.map((a) => ({
-        ...a,
-        amount: Math.round(a.amount * factor * 100) / 100,
-    }));
-
+    const adjusted = acts.map((a) => {
+        const val = parseMoney(a.amount !== undefined ? a.amount : (a.net_amount || 0));
+        return {
+            ...a,
+            amount: isCons(a) ? Math.round(val * 100) / 100 : Math.round(val * factor * 100) / 100,
+        };
+    });
     if (Array.isArray(flaggedItems)) {
         for (const f of flaggedItems) {
             const amt = parseFloat(f.amount) || 0;
@@ -1857,9 +1935,14 @@ async function analyzeFileItem(idx, { forceRefresh = false, showDeductionPopupIf
         const prompt = mode === "data_entry" ? buildDataEntryPrompt() : buildFullAnalysisPrompt();
         const parsed = await callGeminiVision(pageImages, prompt);
 
-        // Apply contract discount distribution if needed & filter virology/false positives
-        if (parsed.contract_discount_pct > 0) {
-            parsed.acts = distributeContractDiscount(parsed.acts || [], parsed.contract_discount_pct, parsed.flagged_items || []);
+        // Apply contract discount distribution with double-discount & addition guards
+        if ((parsed.contract_discount_pct > 0) || (parsed.invoice_summary?.contract_discount > 0)) {
+            parsed.acts = distributeContractDiscount(
+                parsed.acts || [],
+                parsed.invoice_summary,
+                parsed.contract_discount_pct,
+                parsed.flagged_items || []
+            );
         }
 
         // Suppress virology flag if claim contains surgical/endoscopic acts
