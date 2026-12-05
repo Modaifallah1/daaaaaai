@@ -2702,13 +2702,20 @@ function folderMatchesQuery(folderName, query) {
 }
 
 // Walks ONLY subdirectories up to depth 4, sorted newest -> oldest at every level, SKIPPING all files!
-async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "" } = {}) {
+async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "", incrementalNewOnly = false, existingPaths = null } = {}) {
     STATE.isDbIndexing = true;
     STATE.dbIndexCancelled = false;
     const stopBtn = document.getElementById("btnStopIndex");
     if (stopBtn) stopBtn.style.display = "inline-flex";
 
+    if (incrementalNewOnly && !existingPaths) {
+        const curRows = await getAllBatchIndexEntries();
+        existingPaths = new Set(curRows.map((r) => r.relPath));
+    }
+
+    const currentYear = new Date().getFullYear();
     let totalIndexed = 0;
+    let newAdded = 0;
     let totalEntriesSeen = 0;
     let pendingFlush = [];
     let matchedRecord = null;
@@ -2738,6 +2745,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                 if (entry.kind === "directory") {
                     childDirs.push(entry);
                     const relPath = parentRelPath ? `${parentRelPath}/${entry.name}` : entry.name;
+                    const alreadyInDb = existingPaths && existingPaths.has(relPath);
                     const tokens = extractBatchTokens(entry.name);
                     const record = {
                         relPath,
@@ -2749,7 +2757,11 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                         handle: entry,
                         indexedAt: Date.now(),
                     };
-                    pendingFlush.push(record);
+
+                    if (!incrementalNewOnly || !alreadyInDb) {
+                        pendingFlush.push(record);
+                        newAdded++;
+                    }
                     STATE.liveIndexedFolders.set(relPath, record);
                     totalIndexed++;
 
@@ -2770,7 +2782,8 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                 }
 
                 if (localSeen % 20 === 0) {
-                    setStatus(`⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders in DB`, "var(--accent)");
+                    const verb = incrementalNewOnly ? `Checking new in "${curLabel}" (+${newAdded} new)` : `⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders`;
+                    setStatus(verb, "var(--accent)");
                     await new Promise((r) => setTimeout(r, 0));
                 }
             }
@@ -2784,9 +2797,28 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
 
         // Enqueue subdirectories sorted newest -> oldest (skipping recursion into XXXXX 5+ digit batch folders)
         childDirs.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
+        let consecutiveKnownBatches = 0;
+
         for (const subHandle of childDirs) {
-            if (/\d{5,}/.test(subHandle.name)) continue;
+            if (/\d{5,}/.test(subHandle.name)) {
+                if (incrementalNewOnly && existingPaths) {
+                    const rp = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
+                    if (existingPaths.has(rp)) consecutiveKnownBatches++;
+                }
+                continue;
+            }
+
             const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
+
+            if (incrementalNewOnly && existingPaths) {
+                // Skip strictly past-year archive folders (e.g. 2021..currentYear-1) when updating new only
+                const yrMatch = subHandle.name.trim().match(/^(20\d{2})$/);
+                if (yrMatch && parseInt(yrMatch[1], 10) < currentYear && existingPaths.has(relPath)) {
+                    continue;
+                }
+                if (consecutiveKnownBatches >= 50) continue;
+            }
+
             dirQueue.push({ dirHandle: subHandle, parentRelPath: relPath, depth: depth + 1, name: subHandle.name });
         }
         // Keep queue ordered newest -> oldest so all 8 workers pull latest batches first
@@ -2821,7 +2853,48 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         if (stopBtn) stopBtn.style.display = "none";
     }
 
-    return { totalIndexed, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled };
+    return { totalIndexed, newAdded, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled };
+}
+
+async function updateNewFoldersOnly() {
+    if (STATE.isDbIndexing) {
+        setStatus("Folder indexing already running — click ⏹ Stop first", "var(--warning)");
+        return;
+    }
+    let parentHandle = await loadParentHandle();
+    if (!parentHandle) {
+        if (window.location.protocol === "file:" || typeof window.showDirectoryPicker !== "function") {
+            setStatus("Incremental update requires https:// (GitHub Pages) or re-running 📁", "var(--warning)");
+            return;
+        }
+        try {
+            parentHandle = await window.showDirectoryPicker({ mode: "read" });
+            await saveParentHandle(parentHandle);
+        } catch (err) {
+            return;
+        }
+    }
+
+    let perm = await parentHandle.queryPermission({ mode: "read" });
+    if (perm !== "granted") {
+        perm = await parentHandle.requestPermission({ mode: "read" });
+    }
+    if (perm !== "granted") {
+        setStatus(`Read permission denied for "${parentHandle.name}"`, "var(--danger)");
+        return;
+    }
+
+    setStatus(`🔄 Checking newest folders in "${parentHandle.name}" for newly added batches...`, "var(--accent)");
+    const res = await walkParentDirectoryLatestFirst(parentHandle, { maxDepth: 4, incrementalNewOnly: true });
+    const allRows = await getAllBatchIndexEntries();
+    if (res.cancelled) {
+        setStatus(`⏹ Update stopped — added ${res.newAdded} new folder(s). Total DB: ${allRows.length}`, "var(--warning)");
+    } else {
+        setStatus(`✅ Incremental update done: +${res.newAdded} new folder(s) added! Total DB: ${allRows.length}`, "var(--success)");
+    }
+    if (document.getElementById("batchDbModal")?.style.display === "flex") {
+        renderBatchDbModalList();
+    }
 }
 
 // ===== LINK PARENT WITHOUT SCANNING + 12-THREAD POWERSHELL IMPORT =====
