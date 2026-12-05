@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bp-v2-shell-v1';
+const CACHE_NAME = 'bp-v2-shell-v2';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -24,12 +24,22 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Network-first so web updates apply immediately when online, falling back to cache offline
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+
   event.respondWith(
-    caches.match(req).then((cached) => cached || fetch(req))
+    fetch(req, { cache: 'no-cache' })
+      .then((networkResp) => {
+        if (networkResp && networkResp.ok) {
+          const copy = networkResp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return networkResp;
+      })
+      .catch(() => caches.match(req))
   );
 });
