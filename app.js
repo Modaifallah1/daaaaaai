@@ -3425,6 +3425,30 @@ function fnv1a32(str) {
     return h >>> 0;
 }
 
+async function autoUpdateDbOnLaunch() {
+    if (STATE.isDbIndexing) return;
+    if (window.location.protocol === "file:" || typeof window.showDirectoryPicker !== "function") return;
+
+    const parentHandle = await loadParentHandle();
+    if (!parentHandle) return;
+    const curRows = await getAllBatchIndexEntries();
+    if (!curRows.length) return;
+
+    try {
+        let perm = await parentHandle.queryPermission({ mode: "read" });
+        if (perm !== "granted") {
+            perm = await parentHandle.requestPermission({ mode: "read" });
+        }
+        if (perm !== "granted") {
+            setStatus(`Click 🔄 next to DB to check for new folders in "${parentHandle.name}"`, "var(--text-muted)");
+            return;
+        }
+        await updateNewFoldersOnly();
+    } catch (e) {
+        console.warn("Launch auto-update skipped:", e);
+    }
+}
+
 function initAuthGate() {
     const overlay = document.getElementById("authGateOverlay");
     const appRoot = document.getElementById("appRoot");
@@ -3441,6 +3465,7 @@ function initAuthGate() {
             document.title = "Batch Processor V2 — Web Edition";
             inp.value = "";
             if (errEl) errEl.textContent = "";
+            autoUpdateDbOnLaunch();
         } else {
             if (errEl) errEl.textContent = "Invalid password.";
             inp.select();

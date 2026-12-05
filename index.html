@@ -61,6 +61,7 @@
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
                     <div id="folderNameLabel" class="folder-name-label" title="No folder selected" style="flex:1;">No folder selected</div>
                     <button id="btnStopIndex" class="btn-tiny" onclick="cancelDbIndex()" type="button" style="display:none; color:var(--warning); border-color:rgba(251,191,36,0.4);" title="Stop indexing">⏹ Stop</button>
+                    <button id="btnQuickSyncDb" class="btn-tiny" onclick="updateNewFoldersOnly()" type="button" title="Update DB with newly added folders (latest + 1 week)">🔄</button>
                     <button id="batchDbCount" class="btn-tiny" onclick="openBatchDbModal()" type="button" style="color:var(--accent); flex-shrink:0;" title="Click to browse indexed Batch Folders DB">DB: 0</button>
                 </div>
             </div>
