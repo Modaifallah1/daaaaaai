@@ -5,7 +5,7 @@ const LS_CORRECTIONS_KEY = "bp_v2_web_corrections";
 const LS_DONE_KEY = "bp_v2_web_done";
 const LS_PENDING_WIPE_KEY = "bp_v2_pending_pdf_wipe";
 const IDB_NAME = "BP_V2_WebCache";
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
 const IDB_STORE = "analyses";
 const IDB_PDF_STORE = "pdf_blobs";
 const IDB_BATCH_STORE = "batch_index";
@@ -47,6 +47,8 @@ const STATE = {
     batchGeneration: 0,
     prepromptGeneration: 0,
     priorityDownloadIdx: null,
+    isDbIndexing: false,
+    dbIndexCancelled: false,
     inMemoryCache: new Map(),
     ramPdfCache: new Map(), // pdfKey -> Uint8Array
     ramPdfBytes: 0,
@@ -148,9 +150,10 @@ function openCacheDB() {
             if (!db.objectStoreNames.contains(IDB_PDF_STORE)) {
                 db.createObjectStore(IDB_PDF_STORE, { keyPath: "key" });
             }
-            if (!db.objectStoreNames.contains(IDB_BATCH_STORE)) {
-                db.createObjectStore(IDB_BATCH_STORE, { keyPath: "name" });
+            if (db.objectStoreNames.contains(IDB_BATCH_STORE)) {
+                db.deleteObjectStore(IDB_BATCH_STORE);
             }
+            db.createObjectStore(IDB_BATCH_STORE, { keyPath: "relPath" });
             if (!db.objectStoreNames.contains(IDB_HANDLE_STORE)) {
                 db.createObjectStore(IDB_HANDLE_STORE, { keyPath: "id" });
             }
@@ -560,16 +563,23 @@ async function selectFolder() {
             const dirHandle = await window.showDirectoryPicker({ mode: "read" });
             setStatus(`📂 Scanning "${dirHandle.name}"...`, "var(--accent)");
             const entries = [];
+            let hasSubdirs = false;
             for await (const entry of dirHandle.values()) {
                 if (entry.kind === "file" && /\.pdf$/i.test(entry.name)) {
                     entries.push({ name: entry.name, handle: entry, file: null });
                     if (entries.length % 25 === 0) {
                         setStatus(`📂 Scanning "${dirHandle.name}"... ${entries.length} PDFs found`, "var(--accent)");
                     }
+                } else if (entry.kind === "directory") {
+                    hasSubdirs = true;
                 }
             }
             if (entries.length === 0) {
-                setStatus(`No PDF files found inside "${dirHandle.name}"`, "var(--warning)");
+                if (hasSubdirs) {
+                    setStatus(`"${dirHandle.name}" contains subfolders — click 📁 (next to 🔍) to index up to 4 levels deep without scanning files`, "var(--warning)");
+                } else {
+                    setStatus(`No PDF files found inside "${dirHandle.name}"`, "var(--warning)");
+                }
                 return;
             }
             loadFolderFiles(dirHandle.name, entries);
@@ -663,6 +673,7 @@ function createEmptyFileState(entry) {
         clinical_warning: "",
         flagged_items: [],
         deductions_applied: [],
+        deductions_reviewed: false,
         overhead_deducted: 0,
         deduction_notes: "",
         consumables_pct: STATE.settings.extraction.consumables_deduction_pct ?? 10,
@@ -735,6 +746,8 @@ function clearEditorView() {
     document.getElementById("inpConsPct").value = "0";
     document.getElementById("totalAmount").textContent = "0.00";
     document.getElementById("analysisStatus").style.display = "none";
+    const auditBtn = document.getElementById("btnReviewAudit");
+    if (auditBtn) auditBtn.style.display = "none";
     document.getElementById("actsBody").innerHTML = '<tr><td colspan="5" style="text-align:center; padding:18px; color:var(--text-muted);">Select a folder and click a claim file to begin</td></tr>';
 }
 
@@ -913,9 +926,22 @@ async function selectFile(idx, { skipPreprompt = false } = {}) {
     renderCurrentItemToEditor();
     await loadPdfViewer(item);
 
+    // Pop open Clinical Audit modal if this batch-analyzed claim still has unreviewed flagged items
+    if (mode !== "data_entry" && item.flagged_items.length > 0 && !item.deductions_reviewed) {
+        showDeductionModal(item);
+    }
+
     // Trigger sequential background preloading + pre-prompting of next N files
     if (!skipPreprompt && (STATE.settings.preprompt_count || 0) > 0 && !STATE.isBatchRunning) {
         prepromptNextFiles(idx);
+    }
+}
+
+function reviewCurrentAuditFlags() {
+    if (STATE.currentIndex < 0) return;
+    const item = STATE.files[STATE.currentIndex];
+    if (item && item.flagged_items.length > 0) {
+        showDeductionModal(item);
     }
 }
 
@@ -940,7 +966,17 @@ function renderCurrentItemToEditor() {
         diagBanner.style.display = "none";
     }
 
-    // Status pill
+    // Status pill & Clinical Audit review button
+    const auditBtn = document.getElementById("btnReviewAudit");
+    if (auditBtn) {
+        if ((STATE.settings.mode || "full_analysis") !== "data_entry" && item.flagged_items.length > 0) {
+            auditBtn.style.display = "inline-flex";
+            auditBtn.textContent = `⚠ Audit (${item.flagged_items.length})`;
+        } else {
+            auditBtn.style.display = "none";
+        }
+    }
+
     const pill = document.getElementById("analysisStatus");
     if (item.dotState === "busy") {
         pill.style.display = "inline-block";
@@ -2092,12 +2128,16 @@ function showDeductionModal(item) {
 }
 
 function closeDeductionModal() {
+    if (STATE.currentIndex >= 0 && STATE.files[STATE.currentIndex]) {
+        STATE.files[STATE.currentIndex].deductions_reviewed = true;
+    }
     document.getElementById("deductionModal").style.display = "none";
 }
 
 function applySelectedDeductions() {
     if (STATE.currentIndex < 0) return;
     const item = STATE.files[STATE.currentIndex];
+    item.deductions_reviewed = true;
     const checks = Array.from(document.querySelectorAll('#deductionList input[type="checkbox"]:checked'));
     const selected = checks.map((c) => item.flagged_items[parseInt(c.dataset.flagIdx, 10)]).filter(Boolean);
 
@@ -2484,23 +2524,57 @@ function escapeAttr(str) {
     return String(str || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
-// ===== PARENT BATCH FOLDER SEARCH (LATEST -> OLDEST) & LOCAL BATCH DB =====
+// ===== PARENT BATCH FOLDER INDEXER (DEPTH 1..4, DIRECTORIES ONLY, LATEST -> OLDEST) =====
+const MONTH_NAME_MAP = {
+    january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3,
+    april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7,
+    august: 8, aug: 8, september: 9, sep: 9, sept: 9,
+    october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12,
+};
+
+function extractBatchTokens(name) {
+    return String(name || "").match(/\d{4,}/g) || [];
+}
+
 function parseBatchNumberFromName(name) {
-    const matches = String(name || "").match(/\d+/g);
-    if (!matches || !matches.length) return -1;
-    const n = parseInt(matches[matches.length - 1], 10);
-    return Number.isNaN(n) ? -1 : n;
+    const tokens = extractBatchTokens(name);
+    if (tokens.length > 0) {
+        const n = parseInt(tokens[tokens.length - 1], 10);
+        return Number.isNaN(n) ? -1 : n;
+    }
+    const nums = String(name || "").match(/\d+/g);
+    if (nums && nums.length > 0) {
+        const n = parseInt(nums[nums.length - 1], 10);
+        return Number.isNaN(n) ? -1 : n;
+    }
+    return -1;
+}
+
+function parseMonthScore(name) {
+    const lower = String(name || "").toLowerCase();
+    for (const [mName, mNum] of Object.entries(MONTH_NAME_MAP)) {
+        if (new RegExp(`\\b${mName}\\b`).test(lower)) return mNum;
+    }
+    return -1;
 }
 
 function compareFoldersLatestFirst(aName, bName) {
+    // 1. Larger numeric batch / year / day / sequence first (e.g. 220893 > 219603, 2026 > 2025)
     const na = parseBatchNumberFromName(aName);
     const nb = parseBatchNumberFromName(bName);
     if (na !== nb) return nb - na;
+
+    // 2. Named months latest-first (Dec > Nov > ... > Jan)
+    const ma = parseMonthScore(aName);
+    const mb = parseMonthScore(bName);
+    if (ma !== mb) return mb - ma;
+
+    // 3. Descending natural string compare
     return naturalCompare(bName, aName);
 }
 
 async function saveBatchIndexEntries(entries) {
-    if (!entries.length) return;
+    if (!entries || !entries.length) return;
     try {
         const db = await openCacheDB();
         await new Promise((resolve, reject) => {
@@ -2511,7 +2585,9 @@ async function saveBatchIndexEntries(entries) {
             tx.onerror = () => reject(tx.error);
         });
         db.close();
-    } catch (e) { /* ignore */ }
+    } catch (e) {
+        console.warn("Save batch index warning:", e);
+    }
     await refreshBatchDbCount();
 }
 
@@ -2525,11 +2601,32 @@ async function getAllBatchIndexEntries() {
             req.onerror = () => reject(req.error);
         });
         db.close();
-        rows.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
+        rows.sort((a, b) => {
+            if ((a.batchNum ?? -1) !== (b.batchNum ?? -1)) return (b.batchNum ?? -1) - (a.batchNum ?? -1);
+            return compareFoldersLatestFirst(a.relPath || a.name, b.relPath || b.name);
+        });
         return rows;
     } catch (e) {
         return [];
     }
+}
+
+async function clearBatchIndexDb({ silent = false } = {}) {
+    try {
+        const db = await openCacheDB();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction(IDB_BATCH_STORE, "readwrite");
+            tx.objectStore(IDB_BATCH_STORE).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+    } catch (e) { /* ignore */ }
+    await refreshBatchDbCount();
+    if (document.getElementById("batchDbModal")?.style.display === "flex") {
+        renderBatchDbModalList();
+    }
+    if (!silent) setStatus("🗑 Local Batch Folders DB cleared", "var(--success)");
 }
 
 async function refreshBatchDbCount() {
@@ -2568,37 +2665,165 @@ async function loadParentHandle() {
     }
 }
 
+function cancelDbIndex() {
+    STATE.dbIndexCancelled = true;
+    const stopBtn = document.getElementById("btnStopIndex");
+    if (stopBtn) stopBtn.style.display = "none";
+    setStatus("⏹ Stopping folder indexing (keeping folders saved so far)...", "var(--warning)");
+}
+
+function folderMatchesQuery(folderName, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return false;
+    const l = String(folderName || "").toLowerCase();
+    // Exact batch number token match first, or substring match
+    const tokens = extractBatchTokens(l);
+    if (tokens.includes(q)) return true;
+    return l === q || l === `batch_${q}` || l.includes(q);
+}
+
+// Walks ONLY subdirectories up to depth 4, sorted newest -> oldest at every level, SKIPPING all files!
+async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, targetQuery = "" } = {}) {
+    STATE.isDbIndexing = true;
+    STATE.dbIndexCancelled = false;
+    const stopBtn = document.getElementById("btnStopIndex");
+    if (stopBtn) stopBtn.style.display = "inline-flex";
+
+    let totalIndexed = 0;
+    let pendingFlush = [];
+    let matchedRecord = null;
+
+    const flushBatch = async (force = false) => {
+        if (!pendingFlush.length || (!force && pendingFlush.length < 15)) return;
+        const chunk = pendingFlush;
+        pendingFlush = [];
+        await saveBatchIndexEntries(chunk);
+    };
+
+    const recurse = async (dirHandle, parentRelPath, depth) => {
+        if (STATE.dbIndexCancelled || matchedRecord) return;
+        if (depth > maxDepth) return;
+
+        // Read ONLY child directories, completely skipping all files!
+        const childDirs = [];
+        try {
+            for await (const entry of dirHandle.values()) {
+                if (STATE.dbIndexCancelled) break;
+                if (entry.kind === "directory") {
+                    childDirs.push(entry);
+                }
+            }
+        } catch (err) {
+            console.warn(`Cannot read directory at ${parentRelPath || rootHandle.name}:`, err);
+            return;
+        }
+
+        // Sort latest -> oldest at THIS folder depth before traversing
+        childDirs.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
+
+        for (const subHandle of childDirs) {
+            if (STATE.dbIndexCancelled || matchedRecord) break;
+
+            const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
+            const tokens = extractBatchTokens(subHandle.name);
+            const record = {
+                relPath,
+                name: subHandle.name,
+                parentName: rootHandle.name,
+                depth,
+                batchNums: tokens,
+                batchNum: parseBatchNumberFromName(subHandle.name),
+                handle: subHandle,
+                indexedAt: Date.now(),
+            };
+
+            pendingFlush.push(record);
+            totalIndexed++;
+
+            if (totalIndexed % 10 === 0) {
+                setStatus(`📁 Indexing folders (depth ${depth}/${maxDepth}, skipping files)... ${totalIndexed} folders | ${relPath}`, "var(--accent)");
+                await flushBatch(false);
+            }
+
+            if (targetQuery && folderMatchesQuery(subHandle.name, targetQuery)) {
+                matchedRecord = record;
+                await flushBatch(true);
+                return;
+            }
+
+            if (depth < maxDepth) {
+                await recurse(subHandle, relPath, depth + 1);
+            }
+        }
+    };
+
+    try {
+        await recurse(rootHandle, "", 1);
+        await flushBatch(true);
+    } finally {
+        STATE.isDbIndexing = false;
+        if (stopBtn) stopBtn.style.display = "none";
+    }
+
+    return { totalIndexed, matchedRecord, cancelled: STATE.dbIndexCancelled };
+}
+
+async function openBatchDirectoryHandle(dirHandle, displayName) {
+    let perm = await dirHandle.queryPermission({ mode: "read" });
+    if (perm !== "granted") {
+        perm = await dirHandle.requestPermission({ mode: "read" });
+    }
+    if (perm !== "granted") {
+        setStatus(`Permission denied for "${displayName}"`, "var(--danger)");
+        return;
+    }
+
+    setStatus(`📂 Loading XXXXX-YY.pdf list from "${displayName}"...`, "var(--accent)");
+    const pdfEntries = [];
+    for await (const fEntry of dirHandle.values()) {
+        if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
+            pdfEntries.push({ name: fEntry.name, handle: fEntry, file: null });
+        }
+    }
+    if (!pdfEntries.length) {
+        setStatus(`Folder "${displayName}" contains 0 PDF files directly`, "var(--warning)");
+        return;
+    }
+    closeBatchDbModal();
+    await loadFolderFiles(displayName, pdfEntries);
+}
+
 async function setParentFolder() {
+    if (STATE.isDbIndexing) {
+        setStatus("Folder indexing already running — click ⏹ Stop first", "var(--warning)");
+        return;
+    }
     const canUsePicker = window.location.protocol !== "file:" && typeof window.showDirectoryPicker === "function";
     if (canUsePicker) {
         try {
             const parentHandle = await window.showDirectoryPicker({ mode: "read" });
             await saveParentHandle(parentHandle);
-            setStatus(`📁 Indexing subfolders in "${parentHandle.name}" (latest → oldest)...`, "var(--accent)");
-            const folders = [];
-            for await (const entry of parentHandle.values()) {
-                if (entry.kind === "directory") {
-                    folders.push({
-                        name: entry.name,
-                        batchNum: parseBatchNumberFromName(entry.name),
-                        parentName: parentHandle.name,
-                        indexedAt: Date.now(),
-                    });
-                    if (folders.length % 25 === 0) {
-                        setStatus(`📁 Indexing "${parentHandle.name}"... ${folders.length} batch folders`, "var(--accent)");
-                    }
-                }
+            setStatus(`📁 Indexing folders in "${parentHandle.name}" up to 4 levels deep (newest → oldest, skipping files)...`, "var(--accent)");
+            const res = await walkParentDirectoryLatestFirst(parentHandle, { maxDepth: 4 });
+            const allRows = await getAllBatchIndexEntries();
+            if (res.cancelled) {
+                setStatus(`⏹ Indexing stopped — ${allRows.length} folders saved in Local DB`, "var(--warning)");
+            } else {
+                setStatus(`✅ Indexed ${res.totalIndexed} folders (4 levels deep, files skipped). Total DB: ${allRows.length}`, "var(--success)");
             }
-            folders.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
-            await saveBatchIndexEntries(folders);
-            setStatus(`✅ Indexed ${folders.length} batch folder(s) from "${parentHandle.name}" (latest first: ${folders[0]?.name || "none"})`, "var(--success)");
+            if (document.getElementById("batchDbModal")?.style.display === "flex") {
+                renderBatchDbModalList();
+            }
             return;
         } catch (err) {
-            if (err && err.name === "AbortError") return;
-            console.warn("Parent directory picker fallback:", err);
+            if (err && err.name === "AbortError") {
+                setStatus("Parent folder selection cancelled", "var(--text-muted)");
+                return;
+            }
+            console.warn("Parent directory picker error:", err);
         }
     }
-    setStatus("📁 Select the Parent Batches folder to index subfolders (latest → oldest)...", "var(--accent)");
+    setStatus("📁 Select Parent Batches folder (Note: on file:// Chrome scans tree; use HTTPS GitHub Pages for fast directory-only DB)", "var(--accent)");
     triggerFreshFileInput(
         { directory: true },
         (files) => handleParentFilesArray(files),
@@ -2609,30 +2834,38 @@ async function setParentFolder() {
 async function handleParentFilesArray(files) {
     if (!files || !files.length) return;
 
-    const bySubfolder = new Map();
+    const byRelFolder = new Map();
     let parentName = "Parent";
     for (const f of files) {
         if (!/\.pdf$/i.test(f.name)) continue;
         const rel = f.webkitRelativePath || "";
         const parts = rel.split("/").filter(Boolean);
         if (parts.length >= 1) parentName = parts[0];
-        if (parts.length < 3) continue; // need Parent/Batch_XXX/file.pdf
-        const batchFolder = parts[1];
-        if (!bySubfolder.has(batchFolder)) bySubfolder.set(batchFolder, []);
-        bySubfolder.get(batchFolder).push(f);
+        if (parts.length < 3) continue;
+        // Parent/<subfolders up to depth 4>/<file.pdf>
+        const depth = Math.min(4, parts.length - 2);
+        const relPath = parts.slice(1, 1 + depth).join("/");
+        const name = parts[depth];
+        if (!byRelFolder.has(relPath)) byRelFolder.set(relPath, { name, depth, files: [] });
+        if (parts.length - 2 <= 4) {
+            byRelFolder.get(relPath).files.push(f);
+        }
     }
 
-    const sortedNames = Array.from(bySubfolder.keys()).sort(compareFoldersLatestFirst);
+    const sortedPaths = Array.from(byRelFolder.keys()).sort((a, b) => compareFoldersLatestFirst(a, b));
     STATE.parentSubfolderFiles = new Map();
     const dbRows = [];
-    for (const name of sortedNames) {
-        const list = bySubfolder.get(name);
-        STATE.parentSubfolderFiles.set(name, list);
+    for (const relPath of sortedPaths) {
+        const entry = byRelFolder.get(relPath);
+        STATE.parentSubfolderFiles.set(relPath, entry.files);
         dbRows.push({
-            name,
-            batchNum: parseBatchNumberFromName(name),
+            relPath,
+            name: entry.name,
             parentName,
-            fileCount: list.length,
+            depth: entry.depth,
+            batchNums: extractBatchTokens(entry.name),
+            batchNum: parseBatchNumberFromName(entry.name),
+            fileCount: entry.files.length,
             indexedAt: Date.now(),
         });
     }
@@ -2642,38 +2875,54 @@ async function handleParentFilesArray(files) {
     if (query) {
         await findBatchFolder();
     } else {
-        setStatus(`✅ Indexed ${dbRows.length} batches in Local DB (latest: ${sortedNames[0] || "none"}). Enter Batch # and click 🔍`, "var(--success)");
+        setStatus(`✅ Indexed ${dbRows.length} batch folders in Local DB (latest: ${sortedPaths[0] || "none"})`, "var(--success)");
     }
-}
-
-async function handleParentFolderInputChange(event) {
-    await handleParentFilesArray(Array.from(event.target.files || []));
 }
 
 async function findBatchFolder() {
     const query = (document.getElementById("inpBatchSearch")?.value || "").trim();
     if (!query) {
-        setStatus("Enter a batch number (e.g. 219603) then click 🔍", "var(--warning)");
+        await openBatchDbModal();
         return;
     }
-    const qLower = query.toLowerCase();
-    const matchesBatch = (folderName) => {
-        const l = folderName.toLowerCase();
-        return l === qLower || l === `batch_${qLower}` || l.includes(qLower);
-    };
 
-    // 1. Check in-session webkitdirectory parent map first (already sorted latest -> oldest)
+    // 1. Search Local IndexedDB batch_index FIRST (zero VPN reads! already sorted newest -> oldest)
+    const dbRows = await getAllBatchIndexEntries();
+    const matches = dbRows.filter((r) => folderMatchesQuery(r.name, query) || folderMatchesQuery(r.relPath, query));
+
+    // Exact XXXXX token matches rank above partial substring hits
+    const qLower = query.toLowerCase();
+    matches.sort((a, b) => {
+        const aExact = (a.batchNums || []).some((t) => t.toLowerCase() === qLower) ? 1 : 0;
+        const bExact = (b.batchNums || []).some((t) => t.toLowerCase() === qLower) ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return compareFoldersLatestFirst(a.name, b.name);
+    });
+
+    if (matches.length === 1 && matches[0].handle) {
+        await openBatchDirectoryHandle(matches[0].handle, matches[0].name);
+        return;
+    }
+    if (matches.length > 1 && matches.some((m) => m.handle)) {
+        // If multiple matches exist, let user pick exact path in DB modal (pre-filtered!)
+        await openBatchDbModal(query);
+        setStatus(`Found ${matches.length} matching folders for "${query}" — click the one to open`, "var(--accent)");
+        return;
+    }
+
+    // 2. Fallback for in-session webkitdirectory map (file://)
     if (STATE.parentSubfolderFiles.size > 0) {
-        const names = Array.from(STATE.parentSubfolderFiles.keys()).sort(compareFoldersLatestFirst);
-        const hit = names.find(matchesBatch);
-        if (hit) {
-            const pdfs = STATE.parentSubfolderFiles.get(hit).map((f) => ({ name: f.name, file: f, handle: null }));
-            await loadFolderFiles(hit, pdfs);
+        const paths = Array.from(STATE.parentSubfolderFiles.keys()).sort(compareFoldersLatestFirst);
+        const hitPath = paths.find((p) => folderMatchesQuery(p, query));
+        if (hitPath) {
+            const files = STATE.parentSubfolderFiles.get(hitPath);
+            const name = hitPath.split("/").pop() || hitPath;
+            await loadFolderFiles(name, files.map((f) => ({ name: f.name, file: f, handle: null })));
             return;
         }
     }
 
-    // 2. Check persisted FileSystemDirectoryHandle (https / localhost) searching LATEST -> OLDEST & stopping on first hit
+    // 3. Live search on persisted Parent Directory Handle (4 levels deep, newest -> oldest, skips files, stops on match!)
     const parentHandle = await loadParentHandle();
     if (parentHandle) {
         try {
@@ -2682,52 +2931,92 @@ async function findBatchFolder() {
                 perm = await parentHandle.requestPermission({ mode: "read" });
             }
             if (perm === "granted") {
-                setStatus(`🔍 Searching "${parentHandle.name}" latest → oldest for "${query}"...`, "var(--accent)");
-                const subDirs = [];
-                for await (const entry of parentHandle.values()) {
-                    if (entry.kind === "directory") subDirs.push(entry);
-                }
-                subDirs.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
-
-                // Save sorted index to local DB
-                await saveBatchIndexEntries(subDirs.map((d) => ({
-                    name: d.name,
-                    batchNum: parseBatchNumberFromName(d.name),
-                    parentName: parentHandle.name,
-                    indexedAt: Date.now(),
-                })));
-
-                const hitEntry = subDirs.find((d) => matchesBatch(d.name));
-                if (hitEntry) {
-                    setStatus(`📂 Opening matched batch "${hitEntry.name}"...`, "var(--accent)");
-                    const pdfEntries = [];
-                    for await (const fEntry of hitEntry.values()) {
-                        if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
-                            pdfEntries.push({ name: fEntry.name, handle: fEntry, file: null });
-                        }
-                    }
-                    if (!pdfEntries.length) {
-                        setStatus(`Found "${hitEntry.name}" cleanly, but it contains 0 PDFs`, "var(--warning)");
-                        return;
-                    }
-                    await loadFolderFiles(hitEntry.name, pdfEntries);
+                setStatus(`🔍 Live searching "${parentHandle.name}" (4 levels, newest → oldest, skipping files) for "${query}"...`, "var(--accent)");
+                const res = await walkParentDirectoryLatestFirst(parentHandle, { maxDepth: 4, targetQuery: query });
+                if (res.matchedRecord && res.matchedRecord.handle) {
+                    await openBatchDirectoryHandle(res.matchedRecord.handle, res.matchedRecord.name);
                     return;
                 }
-                setStatus(`Batch "${query}" not found across ${subDirs.length} folders in "${parentHandle.name}"`, "var(--warning)");
+                setStatus(`Batch "${query}" not found (indexed ${res.totalIndexed} folders up to depth 4)`, "var(--warning)");
                 return;
             }
         } catch (err) {
-            console.warn("Saved parent handle search failed:", err);
+            console.warn("Parent handle live search failed:", err);
         }
     }
 
-    // 3. Check local DB metadata — if batch is known from a prior file:// session, prompt user to pick parent or batch folder
-    const dbRows = await getAllBatchIndexEntries();
-    const dbHit = dbRows.find((r) => matchesBatch(r.name));
-    if (dbHit) {
-        setStatus(`Found "${dbHit.name}" in Local DB — click 📁 to re-grant parent folder access or 📂 to pick "${dbHit.name}"`, "var(--warning)");
+    if (matches.length > 0) {
+        setStatus(`Found "${matches[0].relPath}" in DB, but browser needs 📁 Set Parent / 📂 Batch Folder access again`, "var(--warning)");
     } else {
-        setStatus(`Click 📁 Set Parent first to index batches (latest → oldest), or 📂 to open a batch directly`, "var(--warning)");
+        setStatus(`Batch "${query}" not in DB yet — click 📁 next to 🔍 to index your Parent folder`, "var(--warning)");
+    }
+}
+
+async function openBatchDbModal(initialFilter = "") {
+    const modal = document.getElementById("batchDbModal");
+    const filterInp = document.getElementById("inpDbFilter");
+    if (!modal || !filterInp) return;
+    if (typeof initialFilter === "string") {
+        filterInp.value = initialFilter;
+    } else {
+        filterInp.value = document.getElementById("inpBatchSearch")?.value.trim() || "";
+    }
+    modal.style.display = "flex";
+    await renderBatchDbModalList();
+    filterInp.focus();
+}
+
+function closeBatchDbModal() {
+    const modal = document.getElementById("batchDbModal");
+    if (modal) modal.style.display = "none";
+}
+
+async function renderBatchDbModalList() {
+    const listEl = document.getElementById("batchDbList");
+    if (!listEl) return;
+    const q = (document.getElementById("inpDbFilter")?.value || "").trim().toLowerCase();
+    const rows = await getAllBatchIndexEntries();
+    const filtered = q
+        ? rows.filter((r) => (r.name || "").toLowerCase().includes(q) || (r.relPath || "").toLowerCase().includes(q))
+        : rows;
+
+    if (filtered.length === 0) {
+        listEl.innerHTML = `<div style="padding:24px; text-align:center; color:var(--text-muted); font-size:12px;">
+            ${rows.length === 0 ? 'Local Batch DB is empty — click <b>📁 Re-Index Parent</b> above to scan 4 folder levels (skipping files).' : `No indexed folders match "${escapeHtml(q)}".`}
+        </div>`;
+        return;
+    }
+
+    listEl.innerHTML = "";
+    const showRows = filtered.slice(0, 200);
+    for (const rec of showRows) {
+        const rowBtn = document.createElement("button");
+        rowBtn.type = "button";
+        rowBtn.style.cssText = "text-align:left; background:var(--bg-tertiary); border:1px solid var(--border); border-radius:6px; padding:8px 10px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; gap:8px; color:var(--text-primary);";
+        rowBtn.innerHTML = `<div style="min-width:0; flex:1;">
+            <div style="font-weight:700; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📁 ${escapeHtml(rec.name)}</div>
+            <div style="font-size:10px; color:var(--text-muted); font-family:'JetBrains Mono',monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(rec.relPath || rec.name)}</div>
+        </div>
+        <span style="font-size:10px; color:var(--accent); flex-shrink:0;">${rec.handle ? "Open →" : (rec.fileCount ? `${rec.fileCount} PDFs` : "Metadata")}</span>`;
+
+        rowBtn.addEventListener("click", async () => {
+            if (rec.handle) {
+                await openBatchDirectoryHandle(rec.handle, rec.name);
+            } else if (STATE.parentSubfolderFiles.has(rec.relPath)) {
+                const files = STATE.parentSubfolderFiles.get(rec.relPath);
+                closeBatchDbModal();
+                await loadFolderFiles(rec.name, files.map((f) => ({ name: f.name, file: f, handle: null })));
+            } else {
+                setStatus(`Re-select parent folder (📁) to restore access to "${rec.relPath}"`, "var(--warning)");
+            }
+        });
+        listEl.appendChild(rowBtn);
+    }
+    if (filtered.length > 200) {
+        const note = document.createElement("div");
+        note.style.cssText = "text-align:center; font-size:11px; color:var(--text-muted); padding:6px;";
+        note.textContent = `Showing top 200 of ${filtered.length} folders — type XXXXX above to narrow results.`;
+        listEl.appendChild(note);
     }
 }
 
@@ -2834,8 +3123,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("btnPickFiles").addEventListener("click", selectPdfFilesDirect);
     document.getElementById("folderInput").addEventListener("change", handleFolderInputChange);
     document.getElementById("btnSetParentFolder").addEventListener("click", setParentFolder);
-    document.getElementById("parentFolderInput").addEventListener("change", handleParentFolderInputChange);
     document.getElementById("btnFindBatch").addEventListener("click", findBatchFolder);
+    document.getElementById("inpDbFilter").addEventListener("input", renderBatchDbModalList);
     document.getElementById("inpBatchSearch").addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); findBatchFolder(); }
     });
