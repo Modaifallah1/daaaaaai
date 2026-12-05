@@ -53,6 +53,8 @@ const STATE = {
     priorityDownloadIdx: null,
     isDbIndexing: false,
     dbIndexCancelled: false,
+    dirListCancelled: false,
+    pendingPreLoad: null,
     activeDirHandle: null,
     activeBatchRelPath: "",
     liveIndexedFolders: new Map(), // relPath -> record (instant search during active scan)
@@ -739,28 +741,7 @@ async function selectFolder() {
     if (canUsePicker) {
         try {
             const dirHandle = await window.showDirectoryPicker({ mode: "read" });
-            setStatus(`📂 Scanning "${dirHandle.name}"...`, "var(--accent)");
-            const entries = [];
-            let hasSubdirs = false;
-            for await (const entry of dirHandle.values()) {
-                if (entry.kind === "file" && /\.pdf$/i.test(entry.name)) {
-                    entries.push({ name: entry.name, handle: entry, file: null });
-                    if (entries.length % 25 === 0) {
-                        setStatus(`📂 Scanning "${dirHandle.name}"... ${entries.length} PDFs found`, "var(--accent)");
-                    }
-                } else if (entry.kind === "directory") {
-                    hasSubdirs = true;
-                }
-            }
-            if (entries.length === 0) {
-                if (hasSubdirs) {
-                    setStatus(`"${dirHandle.name}" contains subfolders — click 📁 (next to 🔍) to index up to 4 levels deep without scanning files`, "var(--warning)");
-                } else {
-                    setStatus(`No PDF files found inside "${dirHandle.name}"`, "var(--warning)");
-                }
-                return;
-            }
-            loadFolderFiles(dirHandle.name, entries, { dirHandle, relPath: "" });
+            openPreLoadBatchModal(dirHandle, dirHandle.name, "");
             return;
         } catch (err) {
             if (err && err.name === "AbortError") {
@@ -877,6 +858,8 @@ async function loadFolderFiles(folderName, rawEntries, { dirHandle = null, relPa
     document.getElementById("folderNameLabel").title = folderName;
     document.getElementById("btnBatchAnalyze").style.display = "flex";
     document.getElementById("sidebarRangeRow").style.display = "flex";
+    const addRangeBtn = document.getElementById("btnAddDirectRange");
+    if (addRangeBtn) addRangeBtn.style.display = dirHandle ? "inline-flex" : "none";
 
     // Restore dot indicator & local PDF blob cache status in 2 fast batch IndexedDB reads (zero VPN/blob reads!)
     const mode = STATE.settings.mode || "full_analysis";
@@ -2936,9 +2919,10 @@ async function loadParentHandle() {
 
 function cancelDbIndex() {
     STATE.dbIndexCancelled = true;
+    STATE.dirListCancelled = true;
     const stopBtn = document.getElementById("btnStopIndex");
     if (stopBtn) stopBtn.style.display = "none";
-    setStatus("⏹ Stopping folder indexing (keeping folders saved so far)...", "var(--warning)");
+    setStatus("⏹ Stopping current scan (keeping items found so far)...", "var(--warning)");
 }
 
 function folderMatchesQuery(folderName, query) {
@@ -3447,6 +3431,249 @@ function syncBatchDirHandlesInBackground(dirHandle, displayName, cacheKey) {
     })();
 }
 
+function inferBatchPrefixFromName(displayName) {
+    const clean = String(displayName || "").trim();
+    const match = clean.match(/(\d{4,})/);
+    return match ? match[1] : clean;
+}
+
+function updatePreLoadRangeInfo() {
+    const infoEl = document.getElementById("preRangeMatchInfo");
+    const prefix = (document.getElementById("preRangePrefix")?.value || "").trim() || "XXXXX";
+    const fromRaw = (document.getElementById("preRangeFrom")?.value || "").trim();
+    const toRaw = (document.getElementById("preRangeTo")?.value || "").trim() || fromRaw;
+    if (!infoEl) return;
+    if (!fromRaw) {
+        infoEl.innerHTML = `Fetches only <code>${escapeHtml(prefix)}-YY.pdf</code> directly (skips full folder scan!)`;
+        return;
+    }
+    const f = parseInt(fromRaw, 10);
+    const t = parseInt(toRaw, 10);
+    if (Number.isNaN(f) || Number.isNaN(t)) {
+        infoEl.textContent = "Enter numbers for From / To (e.g. 735 → 745).";
+        return;
+    }
+    const lo = Math.min(f, t);
+    const hi = Math.max(f, t);
+    const count = hi - lo + 1;
+    infoEl.innerHTML = `Will fetch <b>${count}</b> file(s) directly: <code>${escapeHtml(prefix)}-${lo}.pdf</code> → <code>${escapeHtml(prefix)}-${hi}.pdf</code>`;
+}
+
+function closePreLoadBatchModal() {
+    document.getElementById("preLoadBatchModal").style.display = "none";
+}
+
+function openPreLoadBatchModal(dirHandle, displayName, relPath = "", { appendMode = false } = {}) {
+    closeBatchDbModal();
+    STATE.pendingPreLoad = { dirHandle, displayName, relPath };
+    document.getElementById("preLoadBatchSummary").innerHTML =
+        `📁 <b>${escapeHtml(displayName)}</b>${relPath ? `<br><span style="font-size:11px; color:var(--text-muted);">${escapeHtml(relPath)}</span>` : ""}`;
+
+    const prefixInp = document.getElementById("preRangePrefix");
+    const fromInp = document.getElementById("preRangeFrom");
+    const toInp = document.getElementById("preRangeTo");
+    const appendRow = document.getElementById("preRangeAppendRow");
+    const appendChk = document.getElementById("preRangeAppend");
+
+    prefixInp.value = inferBatchPrefixFromName(displayName);
+    if (!appendMode) {
+        fromInp.value = "";
+        toInp.value = "";
+    }
+    const canAppend = appendMode && STATE.files.length > 0 && STATE.activeDirHandle === dirHandle;
+    if (appendRow) appendRow.style.display = canAppend ? "flex" : "none";
+    if (appendChk) appendChk.checked = Boolean(canAppend);
+
+    updatePreLoadRangeInfo();
+    document.getElementById("preLoadBatchModal").style.display = "flex";
+    setTimeout(() => fromInp.focus(), 30);
+}
+
+function openCurrentDirRangeModal() {
+    if (!STATE.activeDirHandle) {
+        setStatus("No active folder handle — open batch from DB or Batch Folder first", "var(--warning)");
+        return;
+    }
+    openPreLoadBatchModal(STATE.activeDirHandle, STATE.folderName || STATE.activeDirHandle.name, STATE.activeBatchRelPath || "", { appendMode: true });
+}
+
+async function tryGetPdfHandleByNumber(dirHandle, prefix, num, padWidth) {
+    const rawStr = String(num);
+    const candidates = [];
+    if (padWidth > 0 && rawStr.length < padWidth) {
+        candidates.push(`${prefix}-${rawStr.padStart(padWidth, "0")}.pdf`);
+    } else {
+        candidates.push(`${prefix}-${rawStr}.pdf`);
+        if (rawStr.length < 4) {
+            candidates.push(`${prefix}-${rawStr.padStart(4, "0")}.pdf`);
+        }
+    }
+    for (const filename of candidates) {
+        try {
+            const handle = await dirHandle.getFileHandle(filename);
+            return { name: handle.name || filename, handle, file: null };
+        } catch (err) {
+            // Try next candidate
+        }
+    }
+    return null;
+}
+
+async function confirmPreLoadRange() {
+    const ctx = STATE.pendingPreLoad;
+    if (!ctx || !ctx.dirHandle) return;
+
+    const prefix = (document.getElementById("preRangePrefix")?.value || "").trim();
+    const fromStr = (document.getElementById("preRangeFrom")?.value || "").trim();
+    const toStr = (document.getElementById("preRangeTo")?.value || "").trim() || fromStr;
+    const append = Boolean(document.getElementById("preRangeAppend")?.checked)
+        && document.getElementById("preRangeAppendRow")?.style.display !== "none"
+        && STATE.activeDirHandle === ctx.dirHandle;
+
+    if (!prefix) {
+        setStatus("Enter filename prefix (e.g. 220534)", "var(--warning)");
+        return;
+    }
+    const fNum = parseInt(fromStr, 10);
+    const tNum = parseInt(toStr, 10);
+    if (Number.isNaN(fNum) || Number.isNaN(tNum)) {
+        setStatus("Enter valid From / To numbers (e.g. 735 → 745)", "var(--warning)");
+        return;
+    }
+    const lo = Math.min(fNum, tNum);
+    const hi = Math.max(fNum, tNum);
+    const total = hi - lo + 1;
+    if (total > 2000) {
+        setStatus(`Range ${lo} → ${hi} (${total} files) is too huge — pick <= 2000 or use Full Folder Scan`, "var(--warning)");
+        return;
+    }
+
+    const padWidth = (/^0\d+/.test(fromStr) ? fromStr.length : 0);
+    closePreLoadBatchModal();
+
+    STATE.dirListCancelled = false;
+    const stopBtn = document.getElementById("btnStopIndex");
+    if (stopBtn) stopBtn.style.display = "inline-flex";
+
+    const nums = [];
+    for (let n = lo; n <= hi; n++) nums.push(n);
+
+    const found = [];
+    let nextIdx = 0;
+    let checked = 0;
+    const concurrency = Math.min(8, nums.length);
+
+    setStatus(`🎯 Fetching ${prefix}-${lo}..${hi} directly from "${ctx.displayName}"...`, "var(--accent)");
+    const workers = Array.from({ length: concurrency }, async () => {
+        while (!STATE.dirListCancelled && nextIdx < nums.length) {
+            const curN = nums[nextIdx++];
+            const hit = await tryGetPdfHandleByNumber(ctx.dirHandle, prefix, curN, padWidth);
+            checked++;
+            if (hit) found.push(hit);
+            if (checked % 5 === 0 || checked === nums.length) {
+                setStatus(`🎯 Checking ${prefix}-${lo}..${hi}: ${checked}/${nums.length} (${found.length} found)...`, "var(--accent)");
+            }
+        }
+    });
+
+    try {
+        await Promise.all(workers);
+    } finally {
+        if (stopBtn) stopBtn.style.display = "none";
+    }
+
+    if (!found.length) {
+        setStatus(`No ${prefix}-YY.pdf files found between ${lo} and ${hi} in "${ctx.displayName}"`, "var(--warning)");
+        return;
+    }
+
+    found.sort((a, b) => naturalCompare(a.name, b.name));
+
+    if (append) {
+        const existingLower = new Set(STATE.files.map((x) => x.name.toLowerCase()));
+        const mode = STATE.settings.mode || "full_analysis";
+        const [cachedBlobKeys, cachedAnalyses] = await Promise.all([
+            refreshCacheStats(),
+            getAllCachedAnalysesForFolder(STATE.folderName, mode),
+        ]);
+        let addedCount = 0;
+        let firstNewName = null;
+        for (const entry of found) {
+            if (existingLower.has(entry.name.toLowerCase())) continue;
+            const st = createEmptyFileState(entry);
+            if (cachedBlobKeys.has(makePdfBlobKey(st.name))) st.cachedLocal = true;
+            const cached = cachedAnalyses.get(makeCacheKey(st.name, mode));
+            if (cached) {
+                hydrateFileStateFromResult(st, cached);
+                if (st.dotState !== "done") st.dotState = "ready";
+            }
+            if (!firstNewName) firstNewName = st.name;
+            STATE.files.push(st);
+            existingLower.add(entry.name.toLowerCase());
+            addedCount++;
+        }
+        STATE.files.sort((a, b) => naturalCompare(a.name, b.name));
+        document.getElementById("folderNameLabel").textContent = `📁 ${ctx.displayName} (${STATE.files.length} PDFs)`;
+        renderSidebarList();
+        if (firstNewName) {
+            const openIdx = STATE.files.findIndex((x) => x.name === firstNewName);
+            if (openIdx >= 0) await selectFile(openIdx);
+        }
+        setStatus(`✅ Added ${addedCount} PDF(s) (${prefix}-${lo}..${hi}) without scanning full folder`, "var(--success)");
+        return;
+    }
+
+    await loadFolderFiles(ctx.displayName, found, { dirHandle: ctx.dirHandle, relPath: ctx.relPath });
+    setStatus(`✅ Loaded ${found.length} PDF(s) directly (${prefix}-${lo} → ${prefix}-${hi})`, "var(--success)");
+}
+
+async function confirmPreLoadAll() {
+    const ctx = STATE.pendingPreLoad;
+    if (!ctx || !ctx.dirHandle) return;
+    closePreLoadBatchModal();
+
+    STATE.dirListCancelled = false;
+    const stopBtn = document.getElementById("btnStopIndex");
+    if (stopBtn) stopBtn.style.display = "inline-flex";
+
+    setStatus(`📂 Listing PDFs in "${ctx.displayName}"... (click ⏹ Stop anytime)`, "var(--accent)");
+    const pdfEntries = [];
+    let hasSubdirs = false;
+    try {
+        for await (const fEntry of ctx.dirHandle.values()) {
+            if (STATE.dirListCancelled) break;
+            if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
+                pdfEntries.push({ name: fEntry.name, handle: fEntry, file: null });
+                if (pdfEntries.length % 25 === 0) {
+                    setStatus(`📂 Listing PDFs in "${ctx.displayName}"... ${pdfEntries.length} found`, "var(--accent)");
+                }
+            } else if (fEntry.kind === "directory") {
+                hasSubdirs = true;
+            }
+        }
+    } finally {
+        if (stopBtn) stopBtn.style.display = "none";
+    }
+
+    if (!pdfEntries.length) {
+        if (hasSubdirs && !ctx.relPath) {
+            setStatus(`"${ctx.displayName}" contains subfolders — click 📁 (next to 🔍) to index folders`, "var(--warning)");
+        } else {
+            setStatus(`Folder "${ctx.displayName}" contains 0 PDF files directly`, "var(--warning)");
+        }
+        return;
+    }
+
+    const cacheKey = ctx.relPath || ctx.displayName;
+    if (!STATE.dirListCancelled) {
+        saveBatchFileListCache(cacheKey, pdfEntries.map((e) => e.name));
+    }
+    await loadFolderFiles(ctx.displayName, pdfEntries, { dirHandle: ctx.dirHandle, relPath: ctx.relPath });
+    if (STATE.dirListCancelled) {
+        setStatus(`⏹ Stopped folder scan — loaded ${pdfEntries.length} PDF(s) found so far`, "var(--warning)");
+    }
+}
+
 async function openBatchDirectoryHandle(dirHandle, displayName, relPath = "") {
     let perm = await dirHandle.queryPermission({ mode: "read" });
     if (perm !== "granted") {
@@ -3470,23 +3697,7 @@ async function openBatchDirectoryHandle(dirHandle, displayName, relPath = "") {
         return;
     }
 
-    setStatus(`📂 Listing PDFs in "${displayName}"...`, "var(--accent)");
-    const pdfEntries = [];
-    for await (const fEntry of dirHandle.values()) {
-        if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
-            pdfEntries.push({ name: fEntry.name, handle: fEntry, file: null });
-            if (pdfEntries.length % 50 === 0) {
-                setStatus(`📂 Listing PDFs in "${displayName}"... ${pdfEntries.length} found`, "var(--accent)");
-            }
-        }
-    }
-    if (!pdfEntries.length) {
-        setStatus(`Folder "${displayName}" contains 0 PDF files directly`, "var(--warning)");
-        return;
-    }
-    saveBatchFileListCache(cacheKey, pdfEntries.map((e) => e.name));
-    closeBatchDbModal();
-    await loadFolderFiles(displayName, pdfEntries, { dirHandle, relPath });
+    openPreLoadBatchModal(dirHandle, displayName, relPath);
 }
 
 async function setParentFolder() {
@@ -3873,6 +4084,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     // Batch modal events
     document.getElementById("modalRangeFrom").addEventListener("input", updateRangeMatchPreview);
     document.getElementById("modalRangeTo").addEventListener("input", updateRangeMatchPreview);
+    ["preRangePrefix", "preRangeFrom", "preRangeTo"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener("input", updatePreLoadRangeInfo);
+        el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") { e.preventDefault(); confirmPreLoadRange(); }
+        });
+    });
     document.getElementById("btnModalSkip").addEventListener("click", () => {
         closeBatchActionModal();
         if (STATE.files.length > 0 && STATE.currentIndex < 0) {
