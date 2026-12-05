@@ -354,17 +354,36 @@
 
     <!-- BATCH FOLDER DB / SEARCH PICKER MODAL -->
     <div id="batchDbModal" class="modal-overlay" style="display:none;">
-        <div class="modal" style="width:520px; max-width:94vw; max-height:86vh; display:flex; flex-direction:column;">
+        <div class="modal" style="width:580px; max-width:95vw; max-height:88vh; display:flex; flex-direction:column;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <h2 style="margin-bottom:0; font-size:16px;">🗂 Local Batch Folders DB (4-Level Depth)</h2>
                 <button class="btn-tiny" onclick="closeBatchDbModal()" type="button">✕</button>
             </div>
-            <input type="text" id="inpDbFilter" class="inp-field" placeholder="Filter folder name or XXXXX batch number..." style="width:100%; margin-bottom:10px;">
-            <div id="batchDbList" style="flex:1; min-height:140px; max-height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:12px;"></div>
+
+            <!-- FAST MULTI-THREAD POWERSHELL IMPORT -->
+            <div style="background:rgba(15,15,28,0.75); border:1px solid var(--border); border-radius:8px; padding:10px; margin-bottom:10px;">
+                <div style="font-size:10px; font-weight:700; color:var(--accent); text-transform:uppercase; letter-spacing:0.6px; margin-bottom:6px;">
+                    ⚡ Fastest on Slow VPN: 12-Thread PowerShell → Browser DB
+                </div>
+                <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap;">
+                    <input type="text" id="inpPsRootPath" class="inp-field" value="W:\Scan-Cap" placeholder="e.g. W:\Scan-Cap" style="flex:1; min-width:140px; font-size:11px;">
+                    <button class="btn btn-sm btn-outline" onclick="linkParentFolderNoScan()" type="button" title="Link parent folder cleanly without scanning">🔗 1. Link Parent</button>
+                    <button class="btn btn-sm" onclick="copyPowerShellScanner()" type="button" title="Copy 12-thread PowerShell command to clipboard">📋 2. Copy PS</button>
+                    <button class="btn btn-sm btn-success" onclick="importBatchPathsFromClipboard()" type="button" title="Paste folder paths from clipboard into Local DB">📥 3. Paste to DB</button>
+                </div>
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:10px; color:var(--text-muted);">
+                    <span>Run copied command in PowerShell → click <b>Paste to DB</b> (or load <code>.txt</code>)</span>
+                    <button class="btn-tiny" onclick="document.getElementById('inpImportBatchTxt').click()" type="button">📄 Load .txt</button>
+                    <input type="file" id="inpImportBatchTxt" accept=".txt,text/plain" style="display:none;">
+                </div>
+            </div>
+
+            <input type="text" id="inpDbFilter" class="inp-field" placeholder="Filter folder name or XXXXX batch number..." style="width:100%; margin-bottom:8px;">
+            <div id="batchDbList" style="flex:1; min-height:140px; max-height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:12px;"></div>
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                 <button class="btn btn-sm btn-danger" onclick="clearBatchIndexDb()" type="button">🗑 Clear Folder DB</button>
                 <div style="display:flex; gap:6px;">
-                    <button class="btn btn-sm btn-outline" onclick="setParentFolder()" type="button">📁 Re-Index Parent</button>
+                    <button class="btn btn-sm btn-outline" onclick="setParentFolder()" type="button">⚡ Browser Scan (8x)</button>
                     <button class="btn btn-sm btn-outline" onclick="closeBatchDbModal()" type="button">Close</button>
                 </div>
             </div>

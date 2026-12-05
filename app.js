@@ -2713,6 +2713,7 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
     let pendingFlush = [];
     let matchedRecord = null;
 
+    const dirQueue = [{ dirHandle: rootHandle, parentRelPath: "", depth: 1, name: rootHandle.name }];
     const flushBatch = async (force = false) => {
         if (!pendingFlush.length || (!force && pendingFlush.length < 5)) return;
         const chunk = pendingFlush;
@@ -2720,15 +2721,13 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
         await saveBatchIndexEntries(chunk);
     };
 
-    const recurse = async (dirHandle, parentRelPath, depth) => {
-        if (STATE.dbIndexCancelled || matchedRecord) return;
-        if (depth > maxDepth) return;
+    let activeWorkers = 0;
+    const scanOneDir = async ({ dirHandle, parentRelPath, depth }) => {
+        if (STATE.dbIndexCancelled || matchedRecord || depth > maxDepth) return;
 
-        // Read ONLY child directories, completely skipping all files, with live VPN progress!
         const childDirs = [];
         let localSeen = 0;
         const curLabel = parentRelPath || rootHandle.name;
-        setStatus(`📁 Reading "${curLabel}" (depth ${depth}/${maxDepth})...`, "var(--accent)");
 
         try {
             for await (const entry of dirHandle.values()) {
@@ -2770,9 +2769,9 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                     }
                 }
 
-                if (localSeen % 15 === 0) {
-                    setStatus(`📁 "${curLabel}" (depth ${depth}): scanned ${localSeen} items | ${totalIndexed} folders in DB`, "var(--accent)");
-                    await new Promise((r) => setTimeout(r, 0)); // yield so UI repaints DB count
+                if (localSeen % 20 === 0) {
+                    setStatus(`⚡ 8x Indexing "${curLabel}" (depth ${depth}): ${localSeen} items | ${totalIndexed} folders in DB`, "var(--accent)");
+                    await new Promise((r) => setTimeout(r, 0));
                 }
             }
             await flushBatch(true);
@@ -2783,23 +2782,39 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
 
         if (depth >= maxDepth || STATE.dbIndexCancelled || matchedRecord) return;
 
-        // Sort latest -> oldest BEFORE recursing deeper
+        // Enqueue subdirectories sorted newest -> oldest (skipping recursion into XXXXX 5+ digit batch folders)
         childDirs.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
-
         for (const subHandle of childDirs) {
-            if (STATE.dbIndexCancelled || matchedRecord) break;
-
-            // Do NOT recurse inside folders that already have a 5+ digit XXXXX batch number
-            // (batch folders contain XXXXX-YY.pdf files, not deeper batch folders!)
             if (/\d{5,}/.test(subHandle.name)) continue;
-
             const relPath = parentRelPath ? `${parentRelPath}/${subHandle.name}` : subHandle.name;
-            await recurse(subHandle, relPath, depth + 1);
+            dirQueue.push({ dirHandle: subHandle, parentRelPath: relPath, depth: depth + 1, name: subHandle.name });
+        }
+        // Keep queue ordered newest -> oldest so all 8 workers pull latest batches first
+        if (dirQueue.length > 1) {
+            dirQueue.sort((a, b) => compareFoldersLatestFirst(a.name, b.name));
         }
     };
 
+    const WORKER_COUNT = 8;
+    const workers = Array.from({ length: WORKER_COUNT }, async () => {
+        while (!STATE.dbIndexCancelled && !matchedRecord) {
+            const job = dirQueue.shift();
+            if (!job) {
+                if (activeWorkers === 0) break;
+                await new Promise((r) => setTimeout(r, 15));
+                continue;
+            }
+            activeWorkers++;
+            try {
+                await scanOneDir(job);
+            } finally {
+                activeWorkers--;
+            }
+        }
+    });
+
     try {
-        await recurse(rootHandle, "", 1);
+        await Promise.all(workers);
         await flushBatch(true);
     } finally {
         STATE.isDbIndexing = false;
@@ -2807,6 +2822,149 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
     }
 
     return { totalIndexed, totalEntriesSeen, matchedRecord, cancelled: STATE.dbIndexCancelled };
+}
+
+// ===== LINK PARENT WITHOUT SCANNING + 12-THREAD POWERSHELL IMPORT =====
+async function linkParentFolderNoScan() {
+    if (window.location.protocol === "file:" || typeof window.showDirectoryPicker !== "function") {
+        setStatus("Directory linking requires https:// or http://localhost (e.g. GitHub Pages)", "var(--warning)");
+        return;
+    }
+    try {
+        const parentHandle = await window.showDirectoryPicker({ mode: "read" });
+        await saveParentHandle(parentHandle);
+        const inpRoot = document.getElementById("inpPsRootPath");
+        if (inpRoot && (!inpRoot.value.trim() || inpRoot.value === "W:\\Scan-Cap")) {
+            inpRoot.value = `W:\\${parentHandle.name}`;
+        }
+        setStatus(`🔗 Linked parent "${parentHandle.name}" instantly! Now copy PS command or Paste to DB`, "var(--success)");
+    } catch (err) {
+        if (err && err.name !== "AbortError") {
+            setStatus(`Link failed: ${err.message || err}`, "var(--danger)");
+        }
+    }
+}
+
+async function copyPowerShellScanner() {
+    const rawRoot = (document.getElementById("inpPsRootPath")?.value || "W:\\Scan-Cap").trim().replace(/\\+$/, "");
+    const safeRoot = rawRoot.replace(/'/g, "''");
+    const psCmd = `$r='${safeRoot}'; $q=[System.Collections.Concurrent.ConcurrentQueue[object]]::new(); $out=[System.Collections.Concurrent.ConcurrentBag[string]]::new(); $p=[ref]0; $a=[ref]0; $q.Enqueue(@($r,1)); [void][System.Threading.Interlocked]::Increment($p); $pool=[runspacefactory]::CreateRunspacePool(1,12); $pool.Open(); $sb={param($q,$out,$r,$p,$a) while($p.Value -gt 0 -or $a.Value -gt 0){$it=$null; if($q.TryDequeue([ref]$it)){[void][System.Threading.Interlocked]::Increment($a); try{$cur=$it[0];$d=$it[1];if($d -le 4){foreach($dir in [System.IO.Directory]::EnumerateDirectories($cur)){$n=[System.IO.Path]::GetFileName($dir);$out.Add($dir.Substring($r.Length).TrimStart('\\'));if($d -lt 4 -and $n -notmatch '\\d{5,}'){$q.Enqueue(@($dir,$d+1));[void][System.Threading.Interlocked]::Increment($p)}}}}catch{}finally{[void][System.Threading.Interlocked]::Decrement($p);[void][System.Threading.Interlocked]::Decrement($a)}}else{Start-Sleep -Milliseconds 10}}}; $jobs=1..12|ForEach-Object{$ps=[powershell]::Create().AddScript($sb).AddArgument($q).AddArgument($out).AddArgument($r).AddArgument($p).AddArgument($a);$ps.RunspacePool=$pool;@{P=$ps;H=$ps.BeginInvoke()}}; foreach($j in $jobs){$j.P.EndInvoke($j.H);$j.P.Dispose()}; $pool.Close(); $pool.Dispose(); $out | Set-Clipboard; Write-Host "✅ Copied $($out.Count) folders to clipboard! Click Paste to DB in the webapp." -ForegroundColor Green`;
+    await copyTextToClipboard(psCmd);
+    setStatus("📋 Copied 12-thread PowerShell command! Run it in PowerShell, then click 📥 Paste to DB", "var(--success)");
+}
+
+async function importBatchPathsFromClipboard() {
+    try {
+        const text = await navigator.clipboard.readText();
+        if (!text || !text.trim()) {
+            setStatus("Clipboard is empty — run the copied PowerShell script first!", "var(--warning)");
+            return;
+        }
+        await importBatchPathsText(text);
+    } catch (err) {
+        setStatus(`Clipboard read blocked (${err.message || err}) — save to a .txt file and click 📄 Load .txt`, "var(--warning)");
+    }
+}
+
+async function importBatchPathsText(rawText) {
+    const parentHandle = await loadParentHandle();
+    const parentName = parentHandle?.name || "";
+    const rawRoot = (document.getElementById("inpPsRootPath")?.value || "").trim().replace(/\\+$/, "");
+    const lines = String(rawText || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+    if (!lines.length) {
+        setStatus("No folder lines found to import", "var(--warning)");
+        return;
+    }
+
+    const records = [];
+    for (const rawLine of lines) {
+        let rel = rawLine;
+        // Strip full root path prefix if user pasted full paths
+        if (rawRoot && rel.toLowerCase().startsWith(rawRoot.toLowerCase())) {
+            rel = rel.slice(rawRoot.length);
+        }
+        rel = rel.replace(/^[A-Za-z]:\\/, "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        if (!rel) continue;
+
+        // Strip leading parent folder name if duplicated
+        if (parentName && rel.toLowerCase().startsWith(parentName.toLowerCase() + "/")) {
+            rel = rel.slice(parentName.length + 1);
+        }
+
+        const parts = rel.split("/").filter(Boolean);
+        if (!parts.length) continue;
+        const name = parts[parts.length - 1];
+        records.push({
+            relPath: rel,
+            name,
+            parentName: parentName || "Root",
+            depth: parts.length,
+            batchNums: extractBatchTokens(name),
+            batchNum: parseBatchNumberFromName(name),
+            handle: null,
+            indexedAt: Date.now(),
+        });
+    }
+
+    if (!records.length) {
+        setStatus("No valid folder paths parsed from input", "var(--warning)");
+        return;
+    }
+
+    // Save in batches of 500 to keep IndexedDB fast
+    for (let i = 0; i < records.length; i += 500) {
+        await saveBatchIndexEntries(records.slice(i, i + 500));
+    }
+    setStatus(`✅ Imported ${records.length} folders into Local DB in <1s!${parentHandle ? "" : " (Click 🔗 1. Link Parent to open folders)"}`, "var(--success)");
+    await renderBatchDbModalList();
+}
+
+async function resolveBatchHandleByPath(parentHandle, relPath) {
+    let cur = parentHandle;
+    const parts = String(relPath || "").replace(/\\/g, "/").split("/").filter(Boolean);
+    if (parts.length && parts[0].toLowerCase() === cur.name.toLowerCase()) {
+        parts.shift();
+    }
+    for (const seg of parts) {
+        cur = await cur.getDirectoryHandle(seg, { create: false });
+    }
+    return cur;
+}
+
+async function openBatchRecord(rec) {
+    if (rec.handle) {
+        await openBatchDirectoryHandle(rec.handle, rec.name);
+        return true;
+    }
+    if (STATE.parentSubfolderFiles.has(rec.relPath)) {
+        const files = STATE.parentSubfolderFiles.get(rec.relPath);
+        closeBatchDbModal();
+        await loadFolderFiles(rec.name, files.map((f) => ({ name: f.name, file: f, handle: null })));
+        return true;
+    }
+    const parentHandle = await loadParentHandle();
+    if (parentHandle) {
+        let perm = await parentHandle.queryPermission({ mode: "read" });
+        if (perm !== "granted") {
+            perm = await parentHandle.requestPermission({ mode: "read" });
+        }
+        if (perm === "granted") {
+            try {
+                setStatus(`📂 Resolving "${rec.relPath}" directly...`, "var(--accent)");
+                const resolved = await resolveBatchHandleByPath(parentHandle, rec.relPath);
+                rec.handle = resolved;
+                await saveBatchIndexEntries([rec]); // cache resolved handle for future
+                await openBatchDirectoryHandle(resolved, rec.name);
+                return true;
+            } catch (err) {
+                setStatus(`Cannot resolve "${rec.relPath}" under "${parentHandle.name}": ${err.message || err}`, "var(--danger)");
+                return false;
+            }
+        }
+    }
+    setStatus(`Click 🔗 1. Link Parent inside DB modal to grant read access to "${rec.relPath}"`, "var(--warning)");
+    return false;
 }
 
 async function openBatchDirectoryHandle(dirHandle, displayName) {
@@ -2940,12 +3098,11 @@ async function findBatchFolder() {
         return compareFoldersLatestFirst(a.name, b.name);
     });
 
-    if (matches.length === 1 && matches[0].handle) {
-        await openBatchDirectoryHandle(matches[0].handle, matches[0].name);
-        return;
+    if (matches.length === 1) {
+        const opened = await openBatchRecord(matches[0]);
+        if (opened) return;
     }
-    if (matches.length > 1 && matches.some((m) => m.handle)) {
-        // If multiple matches exist, let user pick exact path in DB modal (pre-filtered!)
+    if (matches.length > 1) {
         await openBatchDbModal(query);
         setStatus(`Found ${matches.length} matching folders for "${query}" — click the one to open`, "var(--accent)");
         return;
@@ -3045,19 +3202,9 @@ async function renderBatchDbModalList() {
             <div style="font-weight:700; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📁 ${escapeHtml(rec.name)}</div>
             <div style="font-size:10px; color:var(--text-muted); font-family:'JetBrains Mono',monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(rec.relPath || rec.name)}</div>
         </div>
-        <span style="font-size:10px; color:var(--accent); flex-shrink:0;">${rec.handle ? "Open →" : (rec.fileCount ? `${rec.fileCount} PDFs` : "Metadata")}</span>`;
+        <span style="font-size:10px; color:var(--accent); flex-shrink:0;">Open →</span>`;
 
-        rowBtn.addEventListener("click", async () => {
-            if (rec.handle) {
-                await openBatchDirectoryHandle(rec.handle, rec.name);
-            } else if (STATE.parentSubfolderFiles.has(rec.relPath)) {
-                const files = STATE.parentSubfolderFiles.get(rec.relPath);
-                closeBatchDbModal();
-                await loadFolderFiles(rec.name, files.map((f) => ({ name: f.name, file: f, handle: null })));
-            } else {
-                setStatus(`Re-select parent folder (📁) to restore access to "${rec.relPath}"`, "var(--warning)");
-            }
-        });
+        rowBtn.addEventListener("click", () => openBatchRecord(rec));
         listEl.appendChild(rowBtn);
     }
     if (filtered.length > 200) {
@@ -3173,6 +3320,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("btnSetParentFolder").addEventListener("click", setParentFolder);
     document.getElementById("btnFindBatch").addEventListener("click", findBatchFolder);
     document.getElementById("inpDbFilter").addEventListener("input", renderBatchDbModalList);
+    document.getElementById("inpImportBatchTxt").addEventListener("change", async (e) => {
+        const f = e.target.files?.[0];
+        if (!f) return;
+        await importBatchPathsText(await f.text());
+        e.target.value = "";
+    });
     document.getElementById("inpBatchSearch").addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); findBatchFolder(); }
     });

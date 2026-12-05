@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bp-v2-shell-v5';
+const CACHE_NAME = 'bp-v2-shell-v6';
 const SHELL_ASSETS = [
   './',
   './index.html',
