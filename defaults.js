@@ -411,5 +411,6 @@ window.BP_DEFAULT_SETTINGS = {
     "d dimer",
     "vitamin D"
   ],
-  "preprompt_count": 3
+  "preprompt_count": 3,
+  "pdf_viewer": "native"
 };

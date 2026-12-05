@@ -217,6 +217,7 @@
             </div>
 
             <div class="pdf-container" style="flex:1; min-height:0; display:flex; flex-direction:column; overflow:hidden; position:relative;">
+                <iframe id="nativePdfFrame" class="native-pdf-frame" style="display:none;" title="PDF Viewer"></iframe>
                 <div id="pdfViewerScroll" class="viewer-scroll" style="display:none;"></div>
                 <div id="pdfPlaceholder" style="flex:1; display:flex; align-items:center; justify-content:center; background:#0d101b; color:var(--text-muted); font-size:12px; padding:20px; text-align:center;">
                     Select a folder and choose a PDF from the left sidebar
@@ -297,6 +298,14 @@
                         <option value="data_entry">Data Entry (Summary Only)</option>
                     </select>
                 </div>
+            </div>
+
+            <div class="field">
+                <label>PDF Viewer Engine</label>
+                <select id="setPdfViewer" style="width:100%;">
+                    <option value="native">Chrome Built-in Viewer (Lighter &amp; Faster)</option>
+                    <option value="pdfjs">PDF.js Canvas Viewer (Inline Toolbar)</option>
+                </select>
             </div>
 
             <div class="section-label" style="margin:12px 0 8px;">Extraction Columns</div>

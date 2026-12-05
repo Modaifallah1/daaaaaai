@@ -697,7 +697,7 @@ tbody td.deduct-cell:hover { color: #fda4af !important; }
 /* ─── RIGHT PANEL (PDF) ─── */
 .right-panel {
   flex: 1;
-  min-width: 350px;
+  min-width: 260px;
   display: flex;
   flex-direction: column;
 }
@@ -1536,4 +1536,16 @@ tbody tr.flagged {
 /* Status bar keeps height cleanly visible at bottom */
 .status-bar {
     flex-shrink: 0;
+}
+
+.native-pdf-frame {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: #1a1c26;
+}
+
+body.is-resizing iframe {
+    pointer-events: none !important;
 }

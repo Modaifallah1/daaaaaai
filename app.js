@@ -4,6 +4,8 @@ const LS_SETTINGS_KEY = "bp_v2_web_settings";
 const LS_CORRECTIONS_KEY = "bp_v2_web_corrections";
 const LS_DONE_KEY = "bp_v2_web_done";
 const LS_PENDING_WIPE_KEY = "bp_v2_pending_pdf_wipe";
+const LS_PDF_SIZE_MAP_KEY = "bp_v2_pdf_cache_sizes";
+const LS_RIGHT_PANEL_WIDTH_KEY = "bp_v2_right_panel_width";
 const IDB_NAME = "BP_V2_WebCache";
 const IDB_VERSION = 4;
 const IDB_STORE = "analyses";
@@ -35,7 +37,9 @@ const STATE = {
     files: [], // { name, file, handle, claimNum, cachedLocal, dotState, ... }
     currentIndex: -1,
     activePdfDoc: null,
+    activePdfBlobUrl: null,
     activePdfZoom: 1.0,
+    activePdfUseNativeFit: true,
     activePdfFitScale: 1.0,
     activePdfObserver: null,
     activePdfRendered: new Set(),
@@ -75,6 +79,7 @@ function loadSettings() {
         always_deduct: ["Procalcitonin", "d dimer", "vitamin D"],
         preprompt_count: 3,
         clear_on_exit: false,
+        pdf_viewer: "native",
     });
     try {
         const raw = localStorage.getItem(LS_SETTINGS_KEY);
@@ -82,6 +87,7 @@ function loadSettings() {
             const parsed = JSON.parse(raw);
             return {
                 clear_on_exit: false,
+                pdf_viewer: "native",
                 ...base,
                 ...parsed,
                 extraction: { ...base.extraction, ...(parsed.extraction || {}) },
@@ -220,10 +226,30 @@ async function getCachedPdfBlob(filename) {
     return null;
 }
 
+function loadPdfSizeMap() {
+    try {
+        const raw = localStorage.getItem(LS_PDF_SIZE_MAP_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        }
+    } catch (e) { /* ignore */ }
+    return {};
+}
+
+function persistPdfSizeMap(sizeMap) {
+    try {
+        localStorage.setItem(LS_PDF_SIZE_MAP_KEY, JSON.stringify(sizeMap));
+    } catch (e) { /* ignore */ }
+}
+
 async function putCachedPdfBlob(filename, uint8) {
     const key = makePdfBlobKey(filename);
     const storedCopy = uint8.slice();
     putRamPdfCache(key, storedCopy);
+    const sizeMap = loadPdfSizeMap();
+    sizeMap[key] = storedCopy.byteLength;
+    persistPdfSizeMap(sizeMap);
     try {
         const db = await openCacheDB();
         await new Promise((resolve, reject) => {
@@ -246,23 +272,42 @@ async function putCachedPdfBlob(filename, uint8) {
 
 async function refreshCacheStats() {
     const label = document.getElementById("cacheStatsText");
-    if (!label) return;
+    if (!label) return new Set();
     try {
         const db = await openCacheDB();
-        const stats = await new Promise((resolve, reject) => {
+        const keys = await new Promise((resolve, reject) => {
             const tx = db.transaction(IDB_PDF_STORE, "readonly");
-            const req = tx.objectStore(IDB_PDF_STORE).getAll();
-            req.onsuccess = () => {
-                const rows = req.result || [];
-                const totalBytes = rows.reduce((s, r) => s + (r.size || 0), 0);
-                resolve({ count: rows.length, bytes: totalBytes, keys: new Set(rows.map((r) => r.key)) });
-            };
+            const req = tx.objectStore(IDB_PDF_STORE).getAllKeys();
+            req.onsuccess = () => resolve(req.result || []);
             req.onerror = () => reject(req.error);
         });
+
+        const sizeMap = loadPdfSizeMap();
+        const missing = keys.filter((k) => typeof sizeMap[k] !== "number");
+        if (missing.length > 0) {
+            await new Promise((resolve) => {
+                const tx = db.transaction(IDB_PDF_STORE, "readonly");
+                const store = tx.objectStore(IDB_PDF_STORE);
+                for (const k of missing) {
+                    const req = store.get(k);
+                    req.onsuccess = () => {
+                        const row = req.result;
+                        sizeMap[k] = row ? (row.size || row.bytes?.byteLength || 0) : 0;
+                    };
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => resolve();
+            });
+            persistPdfSizeMap(sizeMap);
+        }
         db.close();
-        const mb = (stats.bytes / (1024 * 1024)).toFixed(1);
-        label.textContent = `Cache: ${stats.count} PDFs (${mb} MB)`;
-        return stats.keys;
+
+        const keySet = new Set(keys);
+        let totalBytes = 0;
+        for (const k of keys) totalBytes += (sizeMap[k] || 0);
+        const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+        label.textContent = `Cache: ${keys.length} PDFs (${mb} MB)`;
+        return keySet;
     } catch (e) {
         label.textContent = "Cache: ready";
         return new Set();
@@ -396,7 +441,7 @@ async function ensurePdfBytes(item, { quiet = false } = {}) {
         let lastErr = null;
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                if (attempt > 0 && (item.handle || STATE.activeDirHandle)) {
+                if ((attempt > 0 || (!item.handle && !item.file)) && (item.handle || STATE.activeDirHandle)) {
                     await refreshItemFileHandle(item);
                 }
                 const fileObj = item.handle ? await item.handle.getFile() : item.file;
@@ -438,6 +483,33 @@ async function ensurePdfBytes(item, { quiet = false } = {}) {
     } finally {
         STATE.pendingPdfReads.delete(pdfKey);
     }
+}
+
+async function getAllCachedAnalysesForFolder(folderName, mode) {
+    const result = new Map();
+    const prefix = mode === "data_entry" ? "de:" : "fa:";
+    const folderPrefix = `${prefix}${String(folderName || "").toLowerCase()}/`;
+    const now = Date.now();
+    try {
+        const db = await openCacheDB();
+        const rows = await new Promise((resolve, reject) => {
+            const tx = db.transaction(IDB_STORE, "readonly");
+            const range = IDBKeyRange.bound(folderPrefix, folderPrefix + "\uffff");
+            const req = tx.objectStore(IDB_STORE).getAll(range);
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+        });
+        db.close();
+        for (const entry of rows) {
+            if (entry && entry.key && (now - entry.timestamp < CACHE_MAX_AGE_MS)) {
+                STATE.inMemoryCache.set(entry.key, entry);
+                result.set(entry.key, entry.data);
+            }
+        }
+    } catch (e) {
+        // Fallback silently
+    }
+    return result;
 }
 
 async function getCachedAnalysis(filename, mode) {
@@ -517,6 +589,7 @@ async function clearPdfBlobCache({ silent = false } = {}) {
         db.close();
     } catch (e) { /* ignore */ }
     try { localStorage.removeItem(LS_PENDING_WIPE_KEY); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem(LS_PDF_SIZE_MAP_KEY); } catch (e) { /* ignore */ }
     await refreshCacheStats();
     renderSidebarList();
     if (!silent) setStatus("🗑 Local downloaded PDF cache cleared", "var(--success)");
@@ -557,8 +630,10 @@ function extractTrailingClaimNum(filename) {
     return Number.isNaN(num) ? null : num;
 }
 
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
 function naturalCompare(a, b) {
-    return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+    return NATURAL_COLLATOR.compare(a, b);
 }
 
 function getClaimCodeFromFilename(filename) {
@@ -803,19 +878,22 @@ async function loadFolderFiles(folderName, rawEntries, { dirHandle = null, relPa
     document.getElementById("btnBatchAnalyze").style.display = "flex";
     document.getElementById("sidebarRangeRow").style.display = "flex";
 
-    // Restore dot indicator & local PDF blob cache status purely from local IndexedDB (zero VPN reads!)
+    // Restore dot indicator & local PDF blob cache status in 2 fast batch IndexedDB reads (zero VPN/blob reads!)
     const mode = STATE.settings.mode || "full_analysis";
-    const cachedBlobKeys = await refreshCacheStats();
-    await Promise.all(STATE.files.map(async (f) => {
+    const [cachedBlobKeys, cachedAnalyses] = await Promise.all([
+        refreshCacheStats(),
+        getAllCachedAnalysesForFolder(folderName, mode),
+    ]);
+    for (const f of STATE.files) {
         if (cachedBlobKeys.has(makePdfBlobKey(f.name))) {
             f.cachedLocal = true;
         }
-        const cached = await getCachedAnalysis(f.name, mode);
+        const cached = cachedAnalyses.get(makeCacheKey(f.name, mode));
         if (cached) {
             hydrateFileStateFromResult(f, cached);
             if (f.dotState !== "done") f.dotState = "ready";
         }
-    }));
+    }
 
     renderSidebarList();
 
@@ -1109,7 +1187,25 @@ function renderCurrentItemToEditor() {
     renderDeductionNotesPanel(item);
 }
 
-// ===== PDF.JS LAZY VIEWER =====
+// ===== PDF VIEWER (CHROME BUILT-IN + PDF.JS OPTION) =====
+function applyNativePdfSrc() {
+    const frame = document.getElementById("nativePdfFrame");
+    const blobUrl = STATE.activePdfBlobUrl;
+    if (!frame || !blobUrl) return;
+    const page = Math.max(1, STATE.activePdfCurrentPage || 1);
+    const zoomPct = Math.round((STATE.activePdfZoom || 1.0) * 100);
+    const hash = STATE.activePdfUseNativeFit
+        ? `page=${page}&view=FitH`
+        : `page=${page}&zoom=${zoomPct}`;
+    const targetUrl = `${blobUrl}#${hash}`;
+    frame.src = "about:blank";
+    requestAnimationFrame(() => {
+        if (STATE.activePdfBlobUrl === blobUrl) frame.src = targetUrl;
+    });
+    document.getElementById("pageInfo").textContent = `P.${page}`;
+    document.getElementById("zoomInfo").textContent = STATE.activePdfUseNativeFit ? "Fit" : `${zoomPct}%`;
+}
+
 function resetPdfViewer() {
     if (STATE.activePdfObserver) {
         STATE.activePdfObserver.disconnect();
@@ -1119,23 +1215,36 @@ function resetPdfViewer() {
         try { STATE.activePdfDoc.destroy(); } catch (e) { /* ignore */ }
         STATE.activePdfDoc = null;
     }
+    if (STATE.activePdfBlobUrl) {
+        try { URL.revokeObjectURL(STATE.activePdfBlobUrl); } catch (e) { /* ignore */ }
+        STATE.activePdfBlobUrl = null;
+    }
     STATE.activePdfRendered.clear();
     STATE.activePdfRendering.clear();
     STATE.activePdfPageCount = 0;
     STATE.activePdfCurrentPage = 1;
+    const frame = document.getElementById("nativePdfFrame");
+    if (frame) {
+        frame.src = "about:blank";
+        frame.style.display = "none";
+    }
     document.getElementById("pdfViewerScroll").innerHTML = "";
     document.getElementById("pdfViewerScroll").style.display = "none";
     document.getElementById("pdfPlaceholder").style.display = "flex";
     document.getElementById("pageInfo").textContent = "0 / 0";
-    document.getElementById("zoomInfo").textContent = `${Math.round(STATE.activePdfZoom * 100)}%`;
+    document.getElementById("zoomInfo").textContent = (STATE.settings.pdf_viewer !== "pdfjs" && STATE.activePdfUseNativeFit)
+        ? "Fit"
+        : `${Math.round(STATE.activePdfZoom * 100)}%`;
 }
 
 async function loadPdfViewer(item) {
     resetPdfViewer();
     const scrollEl = document.getElementById("pdfViewerScroll");
+    const frame = document.getElementById("nativePdfFrame");
     const placeholder = document.getElementById("pdfPlaceholder");
+    const useNative = (STATE.settings.pdf_viewer || "native") !== "pdfjs";
 
-    if (!window.pdfjsLib) {
+    if (!useNative && !window.pdfjsLib) {
         placeholder.textContent = "PDF.js library failed to load.";
         return false;
     }
@@ -1145,6 +1254,23 @@ async function loadPdfViewer(item) {
         : `⬇ Downloading ${item.name} (VPN / folder)...`;
     try {
         const bytes = await ensurePdfBytes(item);
+
+        // Abort if user switched files while downloading
+        if (STATE.currentIndex < 0 || STATE.files[STATE.currentIndex].name !== item.name) {
+            return false;
+        }
+
+        if (useNative && frame) {
+            const blob = new Blob([bytes], { type: "application/pdf" });
+            STATE.activePdfBlobUrl = URL.createObjectURL(blob);
+            STATE.activePdfCurrentPage = 1;
+            placeholder.style.display = "none";
+            scrollEl.style.display = "none";
+            frame.style.display = "block";
+            applyNativePdfSrc();
+            return true;
+        }
+
         const loadingTask = pdfjsLib.getDocument({ data: bytes });
         const pdfDoc = await loadingTask.promise;
 
@@ -1160,6 +1286,7 @@ async function loadPdfViewer(item) {
         document.getElementById("pageInfo").textContent = `1 / ${pdfDoc.numPages}`;
 
         placeholder.style.display = "none";
+        if (frame) frame.style.display = "none";
         scrollEl.style.display = "flex";
         await buildPdfPageSlots(pdfDoc);
         return true;
@@ -1258,6 +1385,11 @@ async function renderViewerPage(pdfDoc, pageNum) {
 }
 
 function goToViewerPage(pageNum) {
+    if (STATE.activePdfBlobUrl && (STATE.settings.pdf_viewer || "native") !== "pdfjs") {
+        STATE.activePdfCurrentPage = Math.max(1, pageNum);
+        applyNativePdfSrc();
+        return;
+    }
     if (!STATE.activePdfDoc || STATE.activePdfPageCount === 0) return;
     const clamped = Math.max(1, Math.min(STATE.activePdfPageCount, pageNum));
     STATE.activePdfCurrentPage = clamped;
@@ -1266,8 +1398,13 @@ function goToViewerPage(pageNum) {
     if (slot) slot.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function setViewerZoom(newZoom) {
+async function setViewerZoom(newZoom, { fit = false } = {}) {
     STATE.activePdfZoom = Math.max(0.4, Math.min(3.0, Math.round(newZoom * 100) / 100));
+    STATE.activePdfUseNativeFit = Boolean(fit);
+    if (STATE.activePdfBlobUrl && (STATE.settings.pdf_viewer || "native") !== "pdfjs") {
+        applyNativePdfSrc();
+        return;
+    }
     document.getElementById("zoomInfo").textContent = `${Math.round(STATE.activePdfZoom * 100)}%`;
     if (STATE.activePdfDoc) {
         await buildPdfPageSlots(STATE.activePdfDoc);
@@ -2553,6 +2690,8 @@ function openSettings() {
     document.getElementById("setGeminiKey").value = s.gemini_key || "";
     document.getElementById("setGeminiModel").value = s.gemini_model || "gemini-3.5-flash-lite";
     document.getElementById("setMode").value = s.mode || "full_analysis";
+    const viewerSel = document.getElementById("setPdfViewer");
+    if (viewerSel) viewerSel.value = s.pdf_viewer || "native";
     document.getElementById("setDescCol").value = s.extraction?.description_column || "الجهة";
     document.getElementById("setAmtCol").value = s.extraction?.amount_column || "المبلغ";
     document.getElementById("setConsPct").value = String(s.extraction?.consumables_deduction_pct ?? 10);
@@ -2570,11 +2709,14 @@ function closeSettings() {
 
 async function saveSettings() {
     const prevMode = STATE.settings.mode;
+    const prevViewer = STATE.settings.pdf_viewer || "native";
     const chkExit = document.getElementById("setClearOnExit");
+    const viewerSel = document.getElementById("setPdfViewer");
     STATE.settings = {
         gemini_key: document.getElementById("setGeminiKey").value.trim(),
         gemini_model: document.getElementById("setGeminiModel").value,
         mode: document.getElementById("setMode").value,
+        pdf_viewer: viewerSel ? viewerSel.value : prevViewer,
         extraction: {
             description_column: document.getElementById("setDescCol").value.trim() || "الجهة",
             amount_column: document.getElementById("setAmtCol").value.trim() || "المبلغ",
@@ -2591,16 +2733,17 @@ async function saveSettings() {
     setStatus("⚙ Settings saved locally", "var(--success)");
 
     if (prevMode !== STATE.settings.mode && STATE.files.length > 0) {
-        // Refresh sidebar cache dots for new mode
-        for (let i = 0; i < STATE.files.length; i++) {
-            const f = STATE.files[i];
+        const cachedMap = await getAllCachedAnalysesForFolder(STATE.folderName, STATE.settings.mode);
+        for (const f of STATE.files) {
             if (f.dotState !== "done") {
-                const cached = await getCachedAnalysis(f.name, STATE.settings.mode);
+                const cached = cachedMap.get(makeCacheKey(f.name, STATE.settings.mode));
                 f.dotState = cached ? "ready" : "idle";
             }
         }
         renderSidebarList();
         if (STATE.currentIndex >= 0) await selectFile(STATE.currentIndex);
+    } else if (prevViewer !== STATE.settings.pdf_viewer && STATE.currentIndex >= 0) {
+        await loadPdfViewer(STATE.files[STATE.currentIndex]);
     }
 }
 
@@ -3236,6 +3379,74 @@ async function openBatchRecord(rec) {
     return false;
 }
 
+async function saveBatchFileListCache(cacheKey, fileNames) {
+    if (!cacheKey || !Array.isArray(fileNames) || !fileNames.length) return;
+    try {
+        const db = await openCacheDB();
+        await new Promise((resolve) => {
+            const tx = db.transaction(IDB_HANDLE_STORE, "readwrite");
+            tx.objectStore(IDB_HANDLE_STORE).put({ id: `batch_files:${cacheKey.toLowerCase()}`, fileNames });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+        db.close();
+    } catch (e) { /* ignore */ }
+}
+
+async function loadBatchFileListCache(cacheKey) {
+    if (!cacheKey) return null;
+    try {
+        const db = await openCacheDB();
+        const row = await new Promise((resolve) => {
+            const tx = db.transaction(IDB_HANDLE_STORE, "readonly");
+            const req = tx.objectStore(IDB_HANDLE_STORE).get(`batch_files:${cacheKey.toLowerCase()}`);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+        });
+        db.close();
+        return Array.isArray(row?.fileNames) ? row.fileNames : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function syncBatchDirHandlesInBackground(dirHandle, displayName, cacheKey) {
+    (async () => {
+        try {
+            const liveEntries = [];
+            for await (const fEntry of dirHandle.values()) {
+                if (STATE.activeDirHandle !== dirHandle) return;
+                if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
+                    liveEntries.push(fEntry);
+                }
+            }
+            if (STATE.activeDirHandle !== dirHandle) return;
+
+            const existingByLower = new Map(STATE.files.map((f) => [f.name.toLowerCase(), f]));
+            let added = false;
+            const liveNames = [];
+            for (const entry of liveEntries) {
+                liveNames.push(entry.name);
+                const existing = existingByLower.get(entry.name.toLowerCase());
+                if (existing) {
+                    existing.handle = entry;
+                } else {
+                    STATE.files.push(createEmptyFileState({ name: entry.name, handle: entry, file: null }));
+                    added = true;
+                }
+            }
+            await saveBatchFileListCache(cacheKey, liveNames);
+            if (added) {
+                STATE.files.sort((a, b) => naturalCompare(a.name, b.name));
+                document.getElementById("folderNameLabel").textContent = `📁 ${displayName} (${STATE.files.length} PDFs)`;
+                renderSidebarList();
+            }
+        } catch (e) {
+            console.warn("Background handle sync warning:", e);
+        }
+    })();
+}
+
 async function openBatchDirectoryHandle(dirHandle, displayName, relPath = "") {
     let perm = await dirHandle.queryPermission({ mode: "read" });
     if (perm !== "granted") {
@@ -3246,17 +3457,34 @@ async function openBatchDirectoryHandle(dirHandle, displayName, relPath = "") {
         return;
     }
 
-    setStatus(`📂 Loading XXXXX-YY.pdf list from "${displayName}"...`, "var(--accent)");
+    const cacheKey = relPath || displayName;
+    const cachedNames = await loadBatchFileListCache(cacheKey);
+    if (cachedNames && cachedNames.length > 0) {
+        closeBatchDbModal();
+        await loadFolderFiles(
+            displayName,
+            cachedNames.map((n) => ({ name: n, handle: null, file: null })),
+            { dirHandle, relPath }
+        );
+        syncBatchDirHandlesInBackground(dirHandle, displayName, cacheKey);
+        return;
+    }
+
+    setStatus(`📂 Listing PDFs in "${displayName}"...`, "var(--accent)");
     const pdfEntries = [];
     for await (const fEntry of dirHandle.values()) {
         if (fEntry.kind === "file" && /\.pdf$/i.test(fEntry.name)) {
             pdfEntries.push({ name: fEntry.name, handle: fEntry, file: null });
+            if (pdfEntries.length % 50 === 0) {
+                setStatus(`📂 Listing PDFs in "${displayName}"... ${pdfEntries.length} found`, "var(--accent)");
+            }
         }
     }
     if (!pdfEntries.length) {
         setStatus(`Folder "${displayName}" contains 0 PDF files directly`, "var(--warning)");
         return;
     }
+    saveBatchFileListCache(cacheKey, pdfEntries.map((e) => e.name));
     closeBatchDbModal();
     await loadFolderFiles(displayName, pdfEntries, { dirHandle, relPath });
 }
@@ -3490,20 +3718,36 @@ function initResizer() {
     const rightPanel = document.getElementById("rightPanel");
     let dragging = false;
 
+    try {
+        const savedW = parseInt(localStorage.getItem(LS_RIGHT_PANEL_WIDTH_KEY) || "", 10);
+        if (savedW >= 260 && savedW < window.innerWidth - 360) {
+            rightPanel.style.width = `${savedW}px`;
+            rightPanel.style.flex = "none";
+        }
+    } catch (e) { /* ignore */ }
+
     handle.addEventListener("mousedown", () => {
         dragging = true;
+        document.body.classList.add("is-resizing");
+        handle.classList.add("dragging");
         document.body.style.cursor = "col-resize";
     });
     window.addEventListener("mousemove", (e) => {
         if (!dragging) return;
-        const w = Math.max(300, Math.min(window.innerWidth - 420, window.innerWidth - e.clientX));
+        const w = Math.max(260, Math.min(window.innerWidth - 360, window.innerWidth - e.clientX));
         rightPanel.style.width = `${w}px`;
         rightPanel.style.flex = "none";
     });
     window.addEventListener("mouseup", () => {
         if (!dragging) return;
         dragging = false;
+        document.body.classList.remove("is-resizing");
+        handle.classList.remove("dragging");
         document.body.style.cursor = "";
+        try {
+            const curW = Math.round(rightPanel.getBoundingClientRect().width);
+            if (curW >= 260) localStorage.setItem(LS_RIGHT_PANEL_WIDTH_KEY, String(curW));
+        } catch (e) { /* ignore */ }
         if (STATE.activePdfDoc) {
             buildPdfPageSlots(STATE.activePdfDoc).catch(() => {});
         }
@@ -3652,9 +3896,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     // Viewer navigation & zoom
     document.getElementById("btnPrevPage").addEventListener("click", () => goToViewerPage(STATE.activePdfCurrentPage - 1));
     document.getElementById("btnNextPage").addEventListener("click", () => goToViewerPage(STATE.activePdfCurrentPage + 1));
-    document.getElementById("btnZoomOut").addEventListener("click", () => setViewerZoom(STATE.activePdfZoom - 0.15));
-    document.getElementById("btnZoomIn").addEventListener("click", () => setViewerZoom(STATE.activePdfZoom + 0.15));
-    document.getElementById("btnZoomFit").addEventListener("click", () => setViewerZoom(1.0));
+    document.getElementById("btnZoomOut").addEventListener("click", () => setViewerZoom(STATE.activePdfZoom - 0.15, { fit: false }));
+    document.getElementById("btnZoomIn").addEventListener("click", () => setViewerZoom(STATE.activePdfZoom + 0.15, { fit: false }));
+    document.getElementById("btnZoomFit").addEventListener("click", () => setViewerZoom(1.0, { fit: true }));
 
     // Track current visible page on scroll
     const scrollEl = document.getElementById("pdfViewerScroll");
