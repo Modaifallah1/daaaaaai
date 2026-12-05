@@ -49,6 +49,8 @@ const STATE = {
     priorityDownloadIdx: null,
     isDbIndexing: false,
     dbIndexCancelled: false,
+    liveIndexedFolders: new Map(), // relPath -> record (instant search during active scan)
+    liveSearchTarget: "",
     inMemoryCache: new Map(),
     ramPdfCache: new Map(), // pdfKey -> Uint8Array
     ramPdfBytes: 0,
@@ -2590,29 +2592,45 @@ async function saveBatchIndexEntries(entries) {
         setStatus(`⚠ DB save error: ${e.message || e}`, "var(--danger)");
     }
     await refreshBatchDbCount();
+    if (document.getElementById("batchDbModal")?.style.display === "flex") {
+        renderBatchDbModalList();
+    }
 }
 
 async function getAllBatchIndexEntries() {
+    let dbRows = [];
     try {
         const db = await openCacheDB();
-        const rows = await new Promise((resolve, reject) => {
+        dbRows = await new Promise((resolve, reject) => {
             const tx = db.transaction(IDB_BATCH_STORE, "readonly");
             const req = tx.objectStore(IDB_BATCH_STORE).getAll();
             req.onsuccess = () => resolve(req.result || []);
             req.onerror = () => reject(req.error);
         });
         db.close();
-        rows.sort((a, b) => {
-            if ((a.batchNum ?? -1) !== (b.batchNum ?? -1)) return (b.batchNum ?? -1) - (a.batchNum ?? -1);
-            return compareFoldersLatestFirst(a.relPath || a.name, b.relPath || b.name);
-        });
-        return rows;
     } catch (e) {
-        return [];
+        dbRows = [];
     }
+
+    // Merge any in-flight live folders discovered during active scan
+    if (STATE.liveIndexedFolders && STATE.liveIndexedFolders.size > 0) {
+        const byPath = new Map(dbRows.map((r) => [r.relPath, r]));
+        for (const [rp, rec] of STATE.liveIndexedFolders.entries()) {
+            byPath.set(rp, rec);
+        }
+        dbRows = Array.from(byPath.values());
+    }
+
+    dbRows.sort((a, b) => {
+        if ((a.batchNum ?? -1) !== (b.batchNum ?? -1)) return (b.batchNum ?? -1) - (a.batchNum ?? -1);
+        return compareFoldersLatestFirst(a.relPath || a.name, b.relPath || b.name);
+    });
+    return dbRows;
 }
 
 async function clearBatchIndexDb({ silent = false } = {}) {
+    STATE.liveIndexedFolders.clear();
+    STATE.liveSearchTarget = "";
     try {
         const db = await openCacheDB();
         await new Promise((resolve, reject) => {
@@ -2733,11 +2751,18 @@ async function walkParentDirectoryLatestFirst(rootHandle, { maxDepth = 4, target
                         indexedAt: Date.now(),
                     };
                     pendingFlush.push(record);
+                    STATE.liveIndexedFolders.set(relPath, record);
                     totalIndexed++;
 
-                    if (targetQuery && folderMatchesQuery(entry.name, targetQuery)) {
+                    const activeTarget = targetQuery || STATE.liveSearchTarget;
+                    if (activeTarget && folderMatchesQuery(entry.name, activeTarget)) {
                         matchedRecord = record;
                         await flushBatch(true);
+                        if (!targetQuery && STATE.liveSearchTarget) {
+                            STATE.liveSearchTarget = "";
+                            setStatus(`🎯 Found "${entry.name}" while indexing — opening...`, "var(--success)");
+                            openBatchDirectoryHandle(entry, entry.name).catch(() => {});
+                        }
                         return;
                     }
                     if (pendingFlush.length >= 5) {
@@ -2938,7 +2963,14 @@ async function findBatchFolder() {
         }
     }
 
-    // 3. Live search on persisted Parent Directory Handle (4 levels deep, newest -> oldest, skips files, stops on match!)
+    // 3. If background indexing is currently populating the DB, queue auto-open instead of starting a second scan!
+    if (STATE.isDbIndexing) {
+        STATE.liveSearchTarget = query;
+        setStatus(`🔍 "${query}" not reached yet — watching active DB scan and will auto-open as soon as found...`, "var(--accent)");
+        return;
+    }
+
+    // 4. Live search on persisted Parent Directory Handle (4 levels deep, newest -> oldest, skips files, stops on match!)
     const parentHandle = await loadParentHandle();
     if (parentHandle) {
         try {
