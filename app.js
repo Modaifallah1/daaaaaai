@@ -2572,7 +2572,7 @@ function applySelectedDeductions() {
 function computeRandomizedConsumablesPct() {
     const basePct = parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 0;
     if (basePct <= 0) return 0;
-    const jitter = (Math.random() * 3.0) - 1.5; // +/- 1.5%
+    const jitter = (Math.random() * 2.0) - 1.0; // +/- 1%
     return Math.max(0, Math.round((basePct + jitter) * 10) / 10);
 }
 
@@ -2768,7 +2768,9 @@ async function copyTextToClipboard(text) {
 function formatICDCode(code) {
     let clean = String(code || "").trim().toUpperCase().replace(/\s+/g, "");
     if (!clean) return "";
-    if (/^[A-Z]\d{2}$/.test(clean)) return `${clean}.`;
+    const dotIdx = clean.indexOf(".");
+    if (dotIdx > 0) clean = clean.slice(0, dotIdx + 1);
+    if (/^[A-Z][0-9A-Z]{2}$/.test(clean)) return `${clean}.`;
     return clean;
 }
 
@@ -2924,7 +2926,7 @@ async function saveSettings() {
     applyModeUI();
     closeSettings();
 
-    // If base Consumables % changed, assign fresh +/- 1.5% randomized percentages across loaded claims
+    // If base Consumables % changed, assign fresh +/- 1% randomized percentages across loaded claims
     if (prevConsPct !== newConsPct && STATE.files.length > 0) {
         for (const f of STATE.files) {
             if (!f._manualConsPct) applyRandomizedConsumablesPct(f);
