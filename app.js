@@ -1680,6 +1680,19 @@ function parseMoney(val) {
     return Number.isFinite(n) ? n : 0;
 }
 
+function parseMoneyExpr(val) {
+    if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+    const s = String(val ?? "").replace(/,/g, "").replace(/\s+/g, "");
+    if (!s) return 0;
+    const terms = s.match(/[+-]?(?:\d+\.?\d*|\.\d+)/g);
+    if (!terms) return parseMoney(s);
+    const total = terms.reduce((sum, t) => {
+        const n = parseFloat(t);
+        return sum + (Number.isFinite(n) ? n : 0);
+    }, 0);
+    return Number.isFinite(total) ? total : 0;
+}
+
 function formatNum(val) {
     return (Number(val) || 0).toLocaleString("en-US", {
         minimumFractionDigits: 2,
@@ -2311,8 +2324,8 @@ function renderActsTable(item) {
         tdAmt.textContent = formatNum(act.amount);
         tdAmt.title = "Click to edit net amount";
         tdAmt.addEventListener("click", () => {
-            startInlineCellEdit(tdAmt, Number(act.amount || 0).toFixed(2), "number", (val) => {
-                const n = parseMoney(val);
+            startInlineCellEdit(tdAmt, Number(act.amount || 0).toFixed(2), "text", (val) => {
+                const n = parseMoneyExpr(val);
                 act.amount = Math.round(n * 100) / 100;
                 renderActsTable(item);
             });
@@ -2325,9 +2338,9 @@ function renderActsTable(item) {
         tdDed.title = "Click to set deduction amount (exported as a separate Act row)";
         tdDed.addEventListener("click", () => {
             const initVal = ded > 0 ? String(ded) : "";
-            startInlineCellEdit(tdDed, initVal, "number", (val) => {
+            startInlineCellEdit(tdDed, initVal, "text", (val) => {
                 const raw = String(val ?? "").trim();
-                const dVal = raw === "" ? 0 : Math.max(0, parseMoney(raw));
+                const dVal = raw === "" ? 0 : Math.max(0, parseMoneyExpr(raw));
                 const prevManual = Number(act._manualDed) || 0;
                 const otherDed = Math.max(0, (Number(act.deduction) || 0) - prevManual);
                 act._manualDed = Math.round(dVal * 100) / 100;
