@@ -838,7 +838,8 @@ function createEmptyFileState(entry) {
         deductions_reviewed: false,
         overhead_deducted: 0,
         deduction_notes: "",
-        consumables_pct: STATE.settings.extraction.consumables_deduction_pct ?? 10,
+        consumables_pct: computeRandomizedConsumablesPct(),
+        _manualConsPct: false,
         skip_finalize: false,
         error: "",
     };
@@ -1087,6 +1088,7 @@ async function selectFile(idx, { skipPreprompt = false } = {}) {
     const mode = STATE.settings.mode || "full_analysis";
     if (!item.acts.length && !item.approval && !item.icd) {
         const cached = await getCachedAnalysis(item.name, mode);
+        if (STATE.currentIndex !== idx) return;
         if (cached) {
             hydrateFileStateFromResult(item, cached);
             if (item.dotState === "idle") item.dotState = "ready";
@@ -1094,8 +1096,10 @@ async function selectFile(idx, { skipPreprompt = false } = {}) {
         }
     }
 
+    if (STATE.currentIndex !== idx) return;
     renderCurrentItemToEditor();
     const viewerOk = await loadPdfViewer(item);
+    if (STATE.currentIndex !== idx) return;
 
     // Pop open Clinical Audit modal if this batch-analyzed claim still has unreviewed flagged items
     if (mode !== "data_entry" && item.flagged_items.length > 0 && !item.deductions_reviewed) {
@@ -1886,8 +1890,9 @@ function hydrateFileStateFromResult(item, rawResult) {
     const rawActs = Array.isArray(rawResult.acts) ? rawResult.acts : (rawResult.invoice_summary?.acts || []);
     item.acts = applyCorrectionAndCanonicalize(rawActs);
     item.original_acts = deepClone(item.acts);
-    item.consumables_pct = STATE.settings.extraction?.consumables_deduction_pct ?? 10;
-    applyRandomizedConsumablesPct(item);
+    if (!item._manualConsPct) {
+        applyRandomizedConsumablesPct(item);
+    }
     item.error = "";
 }
 
@@ -2344,7 +2349,9 @@ function renderActsTable(item) {
         delBtn.addEventListener("click", (e) => {
             e.stopPropagation();
             item.acts.splice(rowIdx, 1);
+            recalculateServicesOverhead(item);
             renderActsTable(item);
+            renderDeductionNotesPanel(item);
         });
         tdDel.appendChild(delBtn);
 
@@ -2414,10 +2421,22 @@ function selectMappedAct(rowIdx, newActName) {
         persistCorrections();
         setStatus(`Learned mapping: "${row.original}" → ${row.mapped_act}`, "var(--success)");
     }
+    recalculateServicesOverhead(item);
     renderActsTable(item);
+    renderDeductionNotesPanel(item);
 }
 
 // ===== DEDUCTION MODAL & OVERHEAD LOGIC =====
+function getFlaggedAmount(f) {
+    if (!f || typeof f !== "object") return 0;
+    if (f.amount !== undefined && f.amount !== null && f.amount !== "") {
+        return Math.max(0, parseMoney(f.amount));
+    }
+    const unit = parseMoney(f.net_amount ?? f.price ?? 0);
+    const qty = parseFloat(f.deduct_quantity ?? f.quantity ?? 1) || 1;
+    return Math.max(0, Math.round(unit * qty * 100) / 100);
+}
+
 function showDeductionModal(item) {
     const list = document.getElementById("deductionList");
     list.innerHTML = "";
@@ -2429,13 +2448,14 @@ function showDeductionModal(item) {
         chk.checked = true;
         chk.dataset.flagIdx = String(idx);
 
+        const amt = getFlaggedAmount(f);
         const body = document.createElement("div");
         body.style.flex = "1";
         body.innerHTML = `<div style="display:flex; justify-content:space-between; font-weight:700; font-size:0.86rem;">
-            <span>${escapeHtml(f.item_name || "Item")}</span>
-            <span style="color:var(--danger);">-${Number(f.amount || 0).toFixed(2)}</span>
+            <span>${escapeHtml(f.item_name || f.service_name || "Item")}</span>
+            <span style="color:var(--danger);">-${amt.toFixed(2)}</span>
         </div>
-        <div style="font-size:0.74rem; color:var(--accent); margin-top:2px;">Category: ${escapeHtml(f.category || "Hospital Laboratory services")}</div>
+        <div style="font-size:0.74rem; color:var(--accent); margin-top:2px;">Category: ${escapeHtml(f.category || f.mapped_act || "Hospital Laboratory services")}</div>
         <div style="font-size:0.74rem; color:var(--text-muted); margin-top:3px;">${escapeHtml(f.reason || "")}</div>`;
 
         card.appendChild(chk);
@@ -2514,9 +2534,9 @@ function applySelectedDeductions() {
     item.overhead_deducted = 0;
 
     for (const f of selected) {
-        const dedAmt = Number(f.amount) || 0;
+        const dedAmt = getFlaggedAmount(f);
         if (dedAmt <= 0) continue;
-        const catCanon = canonicalizeActName(f.category || "Hospital Laboratory services");
+        const catCanon = canonicalizeActName(f.category || f.mapped_act || "Hospital Laboratory services");
 
         // Match target row (never subtract from targetRow.amount; track deduction only so export splits into 2 rows)
         let targetRow = item.acts.find((a) => a.mapped_act.toLowerCase() === catCanon.toLowerCase());
@@ -2549,18 +2569,16 @@ function applySelectedDeductions() {
 }
 
 // ===== CONSUMABLES RANDOMIZATION & FINALIZATION MATH =====
-function applyRandomizedConsumablesPct(item) {
-    if (STATE.noConsActive) {
-        item.consumables_pct = 0;
-        return;
-    }
+function computeRandomizedConsumablesPct() {
     const basePct = parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 0;
-    if (basePct <= 0) {
-        item.consumables_pct = 0;
-        return;
-    }
+    if (basePct <= 0) return 0;
     const jitter = (Math.random() * 3.0) - 1.5; // +/- 1.5%
-    item.consumables_pct = Math.max(0, Math.round((basePct + jitter) * 10) / 10);
+    return Math.max(0, Math.round((basePct + jitter) * 10) / 10);
+}
+
+function applyRandomizedConsumablesPct(item) {
+    if (!item) return;
+    item.consumables_pct = computeRandomizedConsumablesPct();
 }
 
 function toggleNoCons() {
@@ -2574,15 +2592,12 @@ function toggleNoCons() {
         if (!Number.isNaN(curPct) && curPct > 0) STATE.savedConsPct = curPct;
         inp.value = "0";
         inp.disabled = true;
-        if (item) item.consumables_pct = 0;
         setStatus("🚫 Consumables deduction DISABLED (persists across files) — F1 will Apply ICD & Save", "var(--warning)");
     } else {
         inp.disabled = false;
-        const restorePct = (item && item.consumables_pct > 0)
-            ? item.consumables_pct
-            : (STATE.savedConsPct || parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 10);
+        let restorePct = (item && item.consumables_pct > 0) ? item.consumables_pct : computeRandomizedConsumablesPct();
+        if (item && !(item.consumables_pct > 0)) item.consumables_pct = restorePct;
         inp.value = String(restorePct);
-        if (item) item.consumables_pct = restorePct;
         setStatus("🧴 Consumables deduction re-enabled across files", "var(--success)");
     }
     updateNoConsButton(item);
@@ -2886,8 +2901,10 @@ function closeSettings() {
 async function saveSettings() {
     const prevMode = STATE.settings.mode;
     const prevViewer = STATE.settings.pdf_viewer || "native";
+    const prevConsPct = parseFloat(STATE.settings.extraction?.consumables_deduction_pct) || 0;
     const chkExit = document.getElementById("setClearOnExit");
     const viewerSel = document.getElementById("setPdfViewer");
+    const newConsPct = parseFloat(document.getElementById("setConsPct").value) || 0;
     STATE.settings = {
         gemini_key: document.getElementById("setGeminiKey").value.trim(),
         gemini_model: document.getElementById("setGeminiModel").value,
@@ -2896,7 +2913,7 @@ async function saveSettings() {
         extraction: {
             description_column: document.getElementById("setDescCol").value.trim() || "الجهة",
             amount_column: document.getElementById("setAmtCol").value.trim() || "المبلغ",
-            consumables_deduction_pct: parseFloat(document.getElementById("setConsPct").value) || 0,
+            consumables_deduction_pct: newConsPct,
         },
         overhead_rate: parseFloat(document.getElementById("setOverhead").value) || 0,
         preprompt_count: parseInt(document.getElementById("setPreprompt").value, 10) || 0,
@@ -2906,6 +2923,14 @@ async function saveSettings() {
     persistSettings();
     applyModeUI();
     closeSettings();
+
+    // If base Consumables % changed, assign fresh +/- 1.5% randomized percentages across loaded claims
+    if (prevConsPct !== newConsPct && STATE.files.length > 0) {
+        for (const f of STATE.files) {
+            if (!f._manualConsPct) applyRandomizedConsumablesPct(f);
+        }
+        if (STATE.currentIndex >= 0) renderCurrentItemToEditor();
+    }
     setStatus("⚙ Settings saved locally", "var(--success)");
 
     if (prevMode !== STATE.settings.mode && STATE.files.length > 0) {
@@ -4273,6 +4298,30 @@ document.addEventListener("DOMContentLoaded", async () => {
         const consInp = document.getElementById("inpConsPct");
         if (consInp) { consInp.value = "0"; consInp.disabled = true; }
     }
+
+    // Sync live header / consumables edits back onto active claim state immediately
+    document.getElementById("inpApproval")?.addEventListener("input", (e) => {
+        if (STATE.currentIndex >= 0 && STATE.files[STATE.currentIndex]) {
+            STATE.files[STATE.currentIndex].approval = e.target.value.trim();
+        }
+    });
+    document.getElementById("inpIcd")?.addEventListener("input", (e) => {
+        if (STATE.currentIndex >= 0 && STATE.files[STATE.currentIndex]) {
+            STATE.files[STATE.currentIndex].icd = formatICDCode(e.target.value.trim());
+        }
+    });
+    document.getElementById("inpServiceType")?.addEventListener("input", (e) => {
+        if (STATE.currentIndex >= 0 && STATE.files[STATE.currentIndex]) {
+            STATE.files[STATE.currentIndex].service_type = e.target.value.trim();
+        }
+    });
+    document.getElementById("inpConsPct")?.addEventListener("input", (e) => {
+        if (STATE.currentIndex >= 0 && STATE.files[STATE.currentIndex] && !STATE.noConsActive) {
+            const v = parseFloat(e.target.value);
+            STATE.files[STATE.currentIndex].consumables_pct = Number.isNaN(v) ? 0 : Math.max(0, v);
+            STATE.files[STATE.currentIndex]._manualConsPct = true;
+        }
+    });
 
     // Finish any interrupted wipe-on-exit before showing cache stats
     try {
