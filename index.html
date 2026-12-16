@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0a0a12">
+    <title>Document Viewer</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            background: #0a0a12;
+            color: #e8eaf6;
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+        }
+    </style>
+    <script src="vendor/pdf.min.js"></script>
+    <script>
+        if (window.location.protocol === 'file:') {
+            document.write('<script src="vendor/pdf.worker.min.js"><\/script>');
+        } else {
+            if (window.pdfjsLib) {
+                pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+            }
+            const mf = document.createElement('link');
+            mf.rel = 'manifest';
+            mf.href = 'manifest.webmanifest';
+            document.head.appendChild(mf);
+            if ('serviceWorker' in navigator) {
+                navigator.serviceWorker.register('./sw.js').catch(() => {});
+            }
+        }
+    </script>
+</head>
+<body>
+    <!-- PASSWORD LOCK GATE (DECRYPTS APP LOCALLY VIA WEBCRYPTO) -->
+    <div id="authGateOverlay" style="position:fixed; inset:0; background:#090b10; z-index:999999; display:flex; align-items:center; justify-content:center;">
+        <div style="width:320px; max-width:90vw; background:#121521; border:1px solid rgba(100,116,139,0.28); border-radius:12px; padding:22px; box-shadow:0 20px 50px rgba(0,0,0,0.6);">
+            <div style="font-size:15px; font-weight:700; color:#e2e8f0; margin-bottom:6px;">Access Required</div>
+            <div style="font-size:12px; color:#94a3b8; margin-bottom:14px;">Enter password to continue.</div>
+            <input type="password" id="inpAuthPass" autocomplete="off" placeholder="Password" style="width:100%; background:#090b10; border:1px solid #334155; color:#f8fafc; padding:9px 12px; border-radius:7px; font-size:13px; outline:none; margin-bottom:10px;">
+            <div id="authErrorMsg" style="font-size:11px; color:#fb7185; min-height:16px; margin-bottom:8px;"></div>
+            <button id="btnAuthUnlock" type="button" style="width:100%; background:#4f46e5; color:#fff; border:none; border-radius:7px; padding:9px; font-size:13px; font-weight:600; cursor:pointer;">Unlock</button>
+        </div>
+    </div>
+
+    <div id="appHost" style="display:flex; flex-direction:column; flex:1; height:100vh; overflow:hidden;"></div>
+
+    <script src="app.enc.js"></script>
+    <script>
+        (function () {
+            function b64ToBytes(b64) {
+                const bin = atob(b64);
+                const out = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+                return out;
+            }
+
+            async function decryptBundle(payload, password) {
+                if (!window.crypto || !window.crypto.subtle) {
+                    throw new Error("WebCrypto requires HTTPS or localhost.");
+                }
+                const enc = new TextEncoder();
+                const baseKey = await window.crypto.subtle.importKey(
+                    "raw",
+                    enc.encode(password),
+                    "PBKDF2",
+                    false,
+                    ["deriveKey"]
+                );
+                const aesKey = await window.crypto.subtle.deriveKey(
+                    {
+                        name: "PBKDF2",
+                        salt: b64ToBytes(payload.salt),
+                        iterations: payload.iter,
+                        hash: "SHA-256"
+                    },
+                    baseKey,
+                    { name: "AES-GCM", length: 256 },
+                    false,
+                    ["decrypt"]
+                );
+                const plainBuf = await window.crypto.subtle.decrypt(
+                    { name: "AES-GCM", iv: b64ToBytes(payload.iv) },
+                    aesKey,
+                    b64ToBytes(payload.ct)
+                );
+                return JSON.parse(new TextDecoder().decode(plainBuf));
+            }
+
+            document.addEventListener("DOMContentLoaded", () => {
+                const overlay = document.getElementById("authGateOverlay");
+                const appHost = document.getElementById("appHost");
+                const inp = document.getElementById("inpAuthPass");
+                const btn = document.getElementById("btnAuthUnlock");
+                const errEl = document.getElementById("authErrorMsg");
+                if (!overlay || !appHost || !inp || !btn) return;
+
+                let unlocking = false;
+                const tryUnlock = async () => {
+                    if (unlocking) return;
+                    const pass = inp.value || "";
+                    const payload = window.BP_ENC_PAYLOAD;
+                    if (!payload) {
+                        if (errEl) errEl.textContent = "Encrypted payload missing.";
+                        return;
+                    }
+                    unlocking = true;
+                    btn.disabled = true;
+                    btn.textContent = "Unlocking...";
+                    if (errEl) errEl.textContent = "";
+
+                    try {
+                        const bundle = await decryptBundle(payload, pass);
+                        window.__BP_ALREADY_UNLOCKED = true;
+                        try { delete window.BP_ENC_PAYLOAD; } catch { window.BP_ENC_PAYLOAD = null; }
+
+                        if (bundle.css) {
+                            const styleEl = document.createElement("style");
+                            styleEl.id = "bpDecryptedStyle";
+                            styleEl.textContent = bundle.css;
+                            document.head.appendChild(styleEl);
+                        }
+                        if (bundle.html) {
+                            appHost.innerHTML = bundle.html;
+                        }
+                        overlay.style.display = "none";
+                        const appRoot = document.getElementById("appRoot");
+                        if (appRoot) appRoot.style.display = "flex";
+                        inp.value = "";
+
+                        if (bundle.defaultsJs) {
+                            const sDef = document.createElement("script");
+                            sDef.textContent = bundle.defaultsJs;
+                            document.head.appendChild(sDef);
+                        }
+                        if (bundle.appJs) {
+                            const sApp = document.createElement("script");
+                            sApp.textContent = bundle.appJs;
+                            document.head.appendChild(sApp);
+                        }
+                    } catch (err) {
+                        const msg = err && err.message && err.message.includes("WebCrypto")
+                            ? err.message
+                            : "Invalid password.";
+                        if (errEl) errEl.textContent = msg;
+                        inp.select();
+                        btn.disabled = false;
+                        btn.textContent = "Unlock";
+                        unlocking = false;
+                    }
+                };
+
+                btn.addEventListener("click", tryUnlock);
+                inp.addEventListener("keydown", (e) => {
+                    if (e.key === "Enter") {
+                        e.preventDefault();
+                        tryUnlock();
+                    }
+                });
+                inp.focus();
+            });
+        })();
+    </script>
+</body>
+</html>
